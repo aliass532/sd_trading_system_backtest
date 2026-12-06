@@ -45,6 +45,8 @@ for p in list(dst.rglob("*.py")):
     p.write_text(s)
 PY
 find "$TMP" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
-tar -czf "$TMP/payload.tar.gz" -C "$TMP" .
-openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$TMP/payload.tar.gz" -out "$OUT" -pass "env:PAYLOAD_KEY"
+# ⚠️ 压缩包必须写到 TMP **之外** —— 否则 tar 会把自己也打进去（"file changed as we read it"）
+WORK=$(mktemp -d); trap 'rm -rf "$TMP" "$WORK"' EXIT
+tar -czf "$WORK/payload.tar.gz" -C "$TMP" .
+openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$WORK/payload.tar.gz" -out "$OUT" -pass "env:PAYLOAD_KEY"
 echo "已生成: $OUT ($(du -h "$OUT" | cut -f1))"
