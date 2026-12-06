@@ -38,7 +38,19 @@ PAYLOAD_KEY=<与 GitHub secret 同值> ./scripts/pack_payload.sh payload_v1.12.0
 gh release upload data-2026-12-06 payload_v1.12.0.tar.gz.enc --clobber
 ```
 
-## 本地运行
+## 本地运行（两步）
+
+```bash
+# ① 解包核心载荷（需 PAYLOAD_KEY / GH_TOKEN）
+PAYLOAD_KEY=<密钥> GH_TOKEN=<PAT> ./scripts/fetch_payload.sh
+# ② 跑回测（PYTHONPATH 指向 core/）
+MARKET_DATA_DIR=$PWD/data PYTHONPATH=$PWD/core python scripts/run_backtest.py ...
+```
+
+> 主仓 `sd_trading_system` 的 `scripts/backtest_from_db.py` 会**自动委派**到本仓库执行
+> （找不到本仓库时回退主仓副本并告警）。
+
+## 旧节：本地运行
 
 ```bash
 git clone --depth 1 --branch v1.12.0 https://github.com/aliass532/sd_trading_system.git core
