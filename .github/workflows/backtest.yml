@@ -38,15 +38,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: 安装依赖(过滤 requirements.txt —— 去 ta-lib(需系统C库)/mcp-types 等 CI 不友好项; 单一权威 ✓ 兜底 ✓)
+      - name: 安装依赖(主仓 requirements + 本仓增量; 过滤 ta-lib/MetaTrader5 等 CI 不友好项)
         run: |
           python -m pip install -q --upgrade pip
-          grep -viE "^#|^[[:space:]]*$|ta-lib|pandas-ta|MetaTrader5|mcp-types" requirements.txt > /tmp/req-ci.txt
-          echo "pyarrow>=14,<18" >> /tmp/req-ci.txt
-          echo "--- 云端将安装(末 6 行) ---"; tail -6 /tmp/req-ci.txt
-          python -m pip install -q -r /tmp/req-ci.txt \
-            || python -m pip install -q pandas numpy pyyaml pyarrow pydantic pydantic-settings aiohttp \
-                 loguru orjson msgpack tabulate tqdm rich psutil prometheus-client scipy python-dotenv structlog
+          grep -viE "^#|^[[:space:]]*$|ta-lib|pandas-ta|MetaTrader5|mcp-types" core/requirements.txt > /tmp/req.txt
+          cat requirements.txt >> /tmp/req.txt
+          echo "pyarrow>=14,<18" >> /tmp/req.txt
+          sort -u /tmp/req.txt -o /tmp/req.txt
+          python -m pip install -q -r /tmp/req.txt \
+            || python -m pip install -q pandas numpy pyyaml pyarrow redis loguru orjson msgpack \
+                 tabulate tqdm rich psutil prometheus-client scipy python-dotenv structlog \
+                 pydantic pydantic-settings aiohttp
       - name: 显式安装并校验 pyarrow(Parquet 引擎)
         run: |
           python -m pip install "pyarrow>=14,<18" 2>&1 | tail -5
