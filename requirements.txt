@@ -1,0 +1,10 @@
+# 回测子系统依赖（主仓通过 git clone + PYTHONPATH 提供，不在此重复安装）
+pandas>=2.1
+numpy>=1.26
+pyarrow>=14,<18
+pydantic>=2.0
+pydantic-settings>=2.0
+pyyaml>=6.0
+scipy>=1.11
+aiohttp>=3.9
+python-dotenv>=1.0
