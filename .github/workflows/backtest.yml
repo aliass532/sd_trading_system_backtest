@@ -1,0 +1,98 @@
+name: backtest
+# 云端回测: 用**导出的 Parquet** 跑（无需数据库/MT5 ✓ 因回测是纯 DataFrame 计算 ✓）
+# 数据来源: Release 资产 sd_market_data.tar.gz（由本机导出 ✓ 内含 5 品种 × 7 周期 ✓）
+# 复现口径: MARKET_DATA_DIR=data · TIMESCALE_DSN= （空 ⇒ 走 Parquet 回退 ✓ 授权同源 ✓）
+
+on:
+  # 注: 不加 push 触发 —— 曾因 push 自动触发与手动 dispatch 叠加 ⇒ 双倍消耗 Actions 额度 ✗
+  workflow_dispatch:
+    inputs:
+      symbols:     {description: "品种(空格分隔)", required: false, default: "EURUSD GBPUSD USDJPY XAUUSD USDCAD"}
+      start:       {description: "回测起点 YYYY-MM-DD", required: false, default: "2026-06-19"}
+      end:         {description: "回测终点 YYYY-MM-DD", required: false, default: "2026-09-18"}
+      match_tf:    {description: "撮合周期(M1 最精确)", required: false, default: "M1"}
+      spread_mult: {description: "点差乘数(成本压力)", required: false, default: "1.0"}
+      slip_pips:   {description: "入场滑移 pips(成本压力)", required: false, default: "0.0"}
+      tag:         {description: "臂标签(区分口径)", required: false, default: "ci"}
+      decision_tf: {description: "决策周期(M5 与实盘最接近)", required: false, default: "M5"}
+      warmup_days: {description: "预热天数(检测器额外历史; 实盘外约 60)", required: false, default: "60"}
+      drive_every_min: {description: "管线驱动节拍(0=仅bar; 1=每分钟)", required: false, default: "0"}
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        symbol: [EURUSD, GBPUSD, USDJPY, XAUUSD, USDCAD]
+    steps:
+      - uses: actions/checkout@v4
+      - name: 取主仓核心逻辑(回测引擎驱动的是生产代码, 禁止复制)
+        uses: actions/checkout@v4
+        with:
+          repository: aliass532/sd_trading_system
+          ref: v1.12.0
+          path: core
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 安装依赖(过滤 requirements.txt —— 去 ta-lib(需系统C库)/mcp-types 等 CI 不友好项; 单一权威 ✓ 兜底 ✓)
+        run: |
+          python -m pip install -q --upgrade pip
+          grep -viE "^#|^[[:space:]]*$|ta-lib|pandas-ta|MetaTrader5|mcp-types" requirements.txt > /tmp/req-ci.txt
+          echo "pyarrow>=14,<18" >> /tmp/req-ci.txt
+          echo "--- 云端将安装(末 6 行) ---"; tail -6 /tmp/req-ci.txt
+          python -m pip install -q -r /tmp/req-ci.txt \
+            || python -m pip install -q pandas numpy pyyaml pyarrow pydantic pydantic-settings aiohttp \
+                 loguru orjson msgpack tabulate tqdm rich psutil prometheus-client scipy python-dotenv structlog
+      - name: 显式安装并校验 pyarrow(Parquet 引擎)
+        run: |
+          python -m pip install "pyarrow>=14,<18" 2>&1 | tail -5
+          python -c "import pyarrow, sys; print('pyarrow OK', pyarrow.__version__, sys.executable)"
+      - name: 取回市场数据(Release 资产)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo "${{ github.repository }}" --pattern 'sd_market_data.tar.gz' --dir /tmp/dl --clobber             || { echo "::error::数据资产缺失 ⇒ 请先在本机导出并上传 sd_market_data.tar.gz ✓"; exit 1; }
+          mkdir -p data && tar -xzf /tmp/dl/sd_market_data.tar.gz -C data --strip-components=1
+          ls data | head -8; ls data/*.parquet | wc -l
+      - name: 回测 ${{ matrix.symbol }}
+        env:
+          MARKET_DATA_DIR: ${{ github.workspace }}/data
+          TIMESCALE_DSN: ''
+          PYTHONPATH: ${{ github.workspace }}/core:${{ github.workspace }}
+        run: |
+          set -o pipefail
+          python scripts/run_backtest.py --symbol ${{ matrix.symbol }} \
+            --source parquet --allow-fallback \
+            --start ${{ github.event.inputs.start || '2026-06-19' }} \
+            --end   ${{ github.event.inputs.end   || '2026-09-18' }} \
+            --decision-tf ${{ inputs.decision_tf }} \
+            --warmup-days ${{ inputs.warmup_days }} \
+            --drive-every-min ${{ inputs.drive_every_min }} \
+            --tag ${{ inputs.tag }} --match-tf ${{ inputs.match_tf }} \
+            --spread-mult ${{ inputs.spread_mult }} --slip-pips ${{ inputs.slip_pips }} 2>&1 | tee /tmp/bt_${{ matrix.symbol }}.log | tail -40
+      - name: 上传完整日志(诊断用)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: btlog-${{ matrix.symbol }}
+          path: /tmp/bt_${{ matrix.symbol }}.log
+          if-no-files-found: warn
+      - name: 生成 HTML
+        run: |
+          for f in reports/*.json; do [ -f "$f" ] && python scripts/backtest_report_html.py "$f" -o "${f%.json}.html" || true; done
+          ls -la reports/ || true
+      - name: 校验结果(无 JSON 即失败 ✗)
+        run: |
+          n=$(ls reports/*.json 2>/dev/null | wc -l)
+          echo "生成 JSON: $n 份"
+          [ "$n" -ge 1 ] || { echo "::error::${{ matrix.symbol }} 未产出结果 ✗"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backtest-${{ matrix.symbol }}
+          path: |
+            reports/*.json
+            reports/*.html
+          if-no-files-found: error
