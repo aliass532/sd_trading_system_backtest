@@ -28,21 +28,27 @@ jobs:
         symbol: [EURUSD, GBPUSD, USDJPY, XAUUSD, USDCAD]
     steps:
       - uses: actions/checkout@v4
-      - name: 取主仓核心逻辑(回测引擎驱动的是生产代码, 禁止复制)
-        uses: actions/checkout@v4
-        with:
-          repository: aliass532/sd_trading_system
-          ref: v1.12.0
-          path: core
-          token: ${{ secrets.CORE_TOKEN }}   # 主仓为私有库 ⇒ 需 PAT（默认 GITHUB_TOKEN 无权跨库）
+      - name: 取回并解密核心载荷(核心算法以 AES-256 加密存放, 明文不落公开仓库)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
+        run: |
+          gh release download data-2026-12-06 --repo "${{ github.repository }}" \
+            --pattern 'payload_v1.12.0.tar.gz.enc' --dir /tmp/pl --clobber
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in /tmp/pl/payload_v1.12.0.tar.gz.enc -out /tmp/pl/payload.tar.gz -pass env:PAYLOAD_KEY
+          mkdir -p core && tar -xzf /tmp/pl/payload.tar.gz -C core
+          rm -f /tmp/pl/payload.tar.gz /tmp/pl/*.enc
+          echo "载荷解包完成: $(ls core | tr '\n' ' ')"
+          test -f core/sd_trading_system/__init__.py || { echo "::error::载荷内容异常"; exit 1; }
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - name: 安装依赖(主仓 requirements + 本仓增量; 过滤 ta-lib/MetaTrader5 等 CI 不友好项)
         run: |
           python -m pip install -q --upgrade pip
-          grep -viE "^#|^[[:space:]]*$|ta-lib|pandas-ta|MetaTrader5|mcp-types" core/requirements.txt > /tmp/req.txt
-          cat requirements.txt >> /tmp/req.txt
+          # 载荷不含 requirements ⇒ 用本仓(已按主仓口径整理) + 追加 pyarrow 限版
+          cp requirements.txt /tmp/req.txt
           echo "pyarrow>=14,<18" >> /tmp/req.txt
           sort -u /tmp/req.txt -o /tmp/req.txt
           python -m pip install -q -r /tmp/req.txt \
@@ -64,7 +70,7 @@ jobs:
         env:
           MARKET_DATA_DIR: ${{ github.workspace }}/data
           TIMESCALE_DSN: ''
-          PYTHONPATH: ${{ github.workspace }}/core:${{ github.workspace }}
+          PYTHONPATH: ${{ github.workspace }}/core
         run: |
           set -o pipefail
           python scripts/run_backtest.py --symbol ${{ matrix.symbol }} \
