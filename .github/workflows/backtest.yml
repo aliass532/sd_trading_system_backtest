@@ -34,6 +34,7 @@ jobs:
           repository: aliass532/sd_trading_system
           ref: v1.12.0
           path: core
+          token: ${{ secrets.CORE_TOKEN }}   # 主仓为私有库 ⇒ 需 PAT（默认 GITHUB_TOKEN 无权跨库）
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
