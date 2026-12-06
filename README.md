@@ -20,6 +20,24 @@
 
 **核心交易逻辑不在此仓库**：区域检测、管线、路由、影子单全部来自主仓（通过 PYTHONPATH 引入）。
 
+## 核心算法加密（重要）
+
+本仓库是**公开的**，因此**不含任何策略源码**：
+
+| 内容 | 位置 |
+|---|---|
+| 工作流 / CLI / 依赖清单 | 本仓库（明文）|
+| 区域检测、管线、路由、影子单、回测引擎 | **AES-256 加密载荷**（Release 资产 `payload_v1.12.0.tar.gz.enc`）|
+
+CI 用仓库 secret `PAYLOAD_KEY` 解密后运行，明文只在 runner 内存/临时盘上短暂存在。
+
+**重新打包**（主仓代码有改动时）：
+
+```bash
+PAYLOAD_KEY=<与 GitHub secret 同值> ./scripts/pack_payload.sh payload_v1.12.0.tar.gz.enc
+gh release upload data-2026-12-06 payload_v1.12.0.tar.gz.enc --clobber
+```
+
 ## 本地运行
 
 ```bash
