@@ -47,8 +47,9 @@ jobs:
       - name: 安装依赖(主仓 requirements + 本仓增量; 过滤 ta-lib/MetaTrader5 等 CI 不友好项)
         run: |
           python -m pip install -q --upgrade pip
-          # 载荷不含 requirements ⇒ 用本仓(已按主仓口径整理) + 追加 pyarrow 限版
-          cp requirements.txt /tmp/req.txt
+          # 载荷内含主仓 requirements.txt（与生产同口径）⇒ 以它为准，再叠加本仓增量
+          grep -viE "^#|^[[:space:]]*$|ta-lib|pandas-ta|MetaTrader5|mcp-types" core/requirements.txt > /tmp/req.txt
+          cat requirements.txt >> /tmp/req.txt
           echo "pyarrow>=14,<18" >> /tmp/req.txt
           sort -u /tmp/req.txt -o /tmp/req.txt
           python -m pip install -q -r /tmp/req.txt \
