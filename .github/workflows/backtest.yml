@@ -82,6 +82,8 @@ jobs:
           BT_EXIT_TRAILING: ${{ github.event.inputs.no_trailing }}
         run: |
           set -o pipefail
+          # 出场臂参数可见化（三臂实验排障：曾出现 env 未生效而结果与对照臂完全相同）
+          echo "🎛️ [ARM] be_r='${BT_EXIT_BE_R}' partial_r='${BT_EXIT_PARTIAL_R}' partial_pct='${BT_EXIT_PARTIAL_PCT}' trailing='${BT_EXIT_TRAILING}'"
           python scripts/run_backtest.py --symbol ${{ matrix.symbol }} \
             --source parquet --allow-fallback \
             --start ${{ github.event.inputs.start || '2026-06-19' }} \
