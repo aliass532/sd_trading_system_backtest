@@ -17,6 +17,10 @@ on:
       decision_tf: {description: "决策周期(M5 与实盘最接近)", required: false, default: "M5"}
       warmup_days: {description: "预热天数(检测器额外历史; 实盘外约 60)", required: false, default: "60"}
       drive_every_min: {description: "管线驱动节拍(0=仅bar; 1=每分钟)", required: false, default: "0"}
+      be_r:        {description: "保本触发 R(默认1.0; 99=关闭保本)", required: false, default: ""}
+      partial_r:   {description: "首次分批触发 R(默认2.0; 99=关闭分批)", required: false, default: ""}
+      partial_pct: {description: "首次分批比例(默认0.5)", required: false, default: ""}
+      no_trailing: {description: "关闭追踪止损(1=关闭)", required: false, default: ""}
 
 jobs:
   backtest:
@@ -72,6 +76,10 @@ jobs:
           MARKET_DATA_DIR: ${{ github.workspace }}/data
           TIMESCALE_DSN: ''
           PYTHONPATH: ${{ github.workspace }}/core
+          BT_EXIT_BE_R: ${{ github.event.inputs.be_r }}
+          BT_EXIT_PARTIAL_R: ${{ github.event.inputs.partial_r }}
+          BT_EXIT_PARTIAL_PCT: ${{ github.event.inputs.partial_pct }}
+          BT_EXIT_TRAILING: ${{ github.event.inputs.no_trailing }}
         run: |
           set -o pipefail
           python scripts/run_backtest.py --symbol ${{ matrix.symbol }} \
