@@ -59,9 +59,13 @@ def main() -> int:
                 fails.append(f"{t.get('position_id')} 几何异常 entry={e} sl0={s0} tp={tp}")
 
     # ④
-    inv = [t for t in tr if str(t.get("exit_time")) <= str(t.get("entry_time"))]
+    # ★ 2026-12-07: 严格倒挂才判失败（exit==entry 属"同一分钟内进出"，是合法路径）
+    inv = [t for t in tr if str(t.get("exit_time")) < str(t.get("entry_time"))]
+    same_bar = [t for t in tr if str(t.get("exit_time")) == str(t.get("entry_time"))]
+    if same_bar:
+        warns.append(f"同一分钟内进出 {len(same_bar)}/{len(tr)} 笔（合法，但会压低持仓时长中位数）")
     if inv:
-        msg = f"时间倒挂 {len(inv)}/{len(tr)} 笔（exit_time <= entry_time）⇒ 持仓时长/时间分布不可用"
+        msg = f"时间倒挂 {len(inv)}/{len(tr)} 笔（exit_time < entry_time）⇒ 持仓时长/时间分布不可用"
         (fails if a.strict_time else warns).append(msg)
 
     # ⑤ 价格 vs 真实 bar
