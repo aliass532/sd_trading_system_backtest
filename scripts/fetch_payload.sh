@@ -12,9 +12,9 @@ ASSET_ID=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
   | python3 -c "import sys,json;print([a['id'] for a in json.load(sys.stdin)['assets'] if a['name'].startswith('payload')][0])")
 curl -sSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
   "https://api.github.com/repos/aliass532/sd_trading_system_backtest/releases/assets/$ASSET_ID" \
-  -o /tmp/pl/payload_v1.14.1.tar.gz.enc
+  -o /tmp/pl/payload_v1.14.2.tar.gz.enc
 openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
-  -in /tmp/pl/payload_v1.14.1.tar.gz.enc -out /tmp/pl/payload.tar.gz -pass env:PAYLOAD_KEY
+  -in /tmp/pl/payload_v1.14.2.tar.gz.enc -out /tmp/pl/payload.tar.gz -pass env:PAYLOAD_KEY
 tar -xzf /tmp/pl/payload.tar.gz -C core
 rm -f /tmp/pl/payload.tar.gz
 echo "已解包到 $(pwd)/core:"; ls core | tr '\n' ' '; echo

@@ -21,6 +21,7 @@ on:
       partial_r:   {description: "首次分批触发 R(默认2.0; 99=关闭分批)", required: false, default: ""}
       partial_pct: {description: "首次分批比例(默认0.5)", required: false, default: ""}
       no_trailing: {description: "关闭追踪止损(1=关闭)", required: false, default: ""}
+      tp_mult:     {description: "止盈 R 倍数(默认2.1; 如 1.75/3.0)", required: false, default: ""}
 
 jobs:
   backtest:
@@ -38,9 +39,9 @@ jobs:
           PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
         run: |
           gh release download data-2026-12-06 --repo "${{ github.repository }}" \
-            --pattern 'payload_v1.14.1.tar.gz.enc' --dir /tmp/pl --clobber
+            --pattern 'payload_v1.14.2.tar.gz.enc' --dir /tmp/pl --clobber
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
-            -in /tmp/pl/payload_v1.14.1.tar.gz.enc -out /tmp/pl/payload.tar.gz -pass env:PAYLOAD_KEY
+            -in /tmp/pl/payload_v1.14.2.tar.gz.enc -out /tmp/pl/payload.tar.gz -pass env:PAYLOAD_KEY
           mkdir -p core && tar -xzf /tmp/pl/payload.tar.gz -C core
           rm -f /tmp/pl/payload.tar.gz /tmp/pl/*.enc
           echo "载荷解包完成: $(ls core | tr '\n' ' ')"
@@ -83,6 +84,7 @@ jobs:
           #   ⇒ 必须映射成 BT_EXIT_TRAILING=0（此前直接透传 '1' ⇒ 追踪反而保持开启，
           #   导致"关保本"臂与对照臂结果完全相同 —— 实测 USDCAD/USDJPY 逐笔一致）
           BT_EXIT_TRAILING: ${{ inputs.no_trailing == '1' && '0' || '1' }}
+          ZONE_TP_FALLBACK_MULT: ${{ inputs.tp_mult }}
         run: |
           set -o pipefail
           # 出场臂参数可见化（三臂实验排障：曾出现 env 未生效而结果与对照臂完全相同）
