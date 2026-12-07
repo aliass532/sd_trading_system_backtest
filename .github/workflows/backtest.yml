@@ -79,7 +79,10 @@ jobs:
           BT_EXIT_BE_R: ${{ inputs.be_r }}
           BT_EXIT_PARTIAL_R: ${{ inputs.partial_r }}
           BT_EXIT_PARTIAL_PCT: ${{ inputs.partial_pct }}
-          BT_EXIT_TRAILING: ${{ inputs.no_trailing }}
+          # 语义修正（2026-12-07）：输入 `no_trailing=1` 表示**关闭**追踪
+          #   ⇒ 必须映射成 BT_EXIT_TRAILING=0（此前直接透传 '1' ⇒ 追踪反而保持开启，
+          #   导致"关保本"臂与对照臂结果完全相同 —— 实测 USDCAD/USDJPY 逐笔一致）
+          BT_EXIT_TRAILING: ${{ inputs.no_trailing == '1' && '0' || '1' }}
         run: |
           set -o pipefail
           # 出场臂参数可见化（三臂实验排障：曾出现 env 未生效而结果与对照臂完全相同）
