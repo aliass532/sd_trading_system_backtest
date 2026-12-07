@@ -76,10 +76,10 @@ jobs:
           MARKET_DATA_DIR: ${{ github.workspace }}/data
           TIMESCALE_DSN: ''
           PYTHONPATH: ${{ github.workspace }}/core
-          BT_EXIT_BE_R: ${{ github.event.inputs.be_r }}
-          BT_EXIT_PARTIAL_R: ${{ github.event.inputs.partial_r }}
-          BT_EXIT_PARTIAL_PCT: ${{ github.event.inputs.partial_pct }}
-          BT_EXIT_TRAILING: ${{ github.event.inputs.no_trailing }}
+          BT_EXIT_BE_R: ${{ inputs.be_r }}
+          BT_EXIT_PARTIAL_R: ${{ inputs.partial_r }}
+          BT_EXIT_PARTIAL_PCT: ${{ inputs.partial_pct }}
+          BT_EXIT_TRAILING: ${{ inputs.no_trailing }}
         run: |
           set -o pipefail
           # 出场臂参数可见化（三臂实验排障：曾出现 env 未生效而结果与对照臂完全相同）
