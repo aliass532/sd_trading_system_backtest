@@ -26,21 +26,18 @@ jobs:
             -in /tmp/pl/payload_v1.15.0.tar.gz.enc -out /tmp/pl/payload.tar.gz -pass env:PAYLOAD_KEY
           mkdir -p core && tar -xzf /tmp/pl/payload.tar.gz -C core
           rm -f /tmp/pl/payload.tar.gz /tmp/pl/*.enc
-      - name: 依赖
+      - name: 安装依赖(主仓 requirements + 本仓增量; 过滤 ta-lib/MetaTrader5 等 CI 不友好项)
         run: |
           python -m pip install -q --upgrade pip
-          # setuptools>=81 移除 pkg_resources ⇒ 老包构建失败（实测 numba 依赖链报 ModuleNotFoundError: pkg_resources）
-          python -m pip install -q "setuptools<81" wheel
+          # 载荷内含主仓 requirements.txt（与生产同口径）⇒ 以它为准，再叠加本仓增量
           grep -viE "^#|^[[:space:]]*$|ta-lib|pandas-ta|MetaTrader5|mcp-types" core/requirements.txt > /tmp/req.txt
           cat requirements.txt >> /tmp/req.txt
           echo "pyarrow>=14,<18" >> /tmp/req.txt
           sort -u /tmp/req.txt -o /tmp/req.txt
-          # 与 backtest.yml 完全一致的容错安装（曾因缺 fallback 在 pip 阶段 400+ 依赖处失败）
           python -m pip install -q -r /tmp/req.txt \
             || python -m pip install -q pandas numpy pyyaml pyarrow redis loguru orjson msgpack \
                  tabulate tqdm rich psutil prometheus-client scipy python-dotenv structlog \
-                 pydantic pydantic-settings aiohttp numba ta-lib-free 2>/dev/null || true
-          python -m pip install "pyarrow>=14,<18" 2>&1 | tail -2
+                 pydantic pydantic-settings aiohttp
       - name: 取回数据
         env:
           GH_TOKEN: ${{ github.token }}
