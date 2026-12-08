@@ -1,0 +1,72 @@
+name: determinism
+# 确定性回归（2026-12-08 复盘 P1）：同一输入跑两次，报告必须**逐字节相同**。
+#   动机：曾出现"同载荷跨批次 77 笔 vs 67 笔"，无法判定是版本差异还是随机性。
+#   用法：Actions → determinism → Run workflow（默认 EURUSD 2 天窗口）。
+on:
+  workflow_dispatch:
+    inputs:
+      symbol: {description: "品种", required: false, default: "EURUSD"}
+      start:  {description: "起点", required: false, default: "2026-11-19"}
+      end:    {description: "终点", required: false, default: "2026-11-21"}
+
+jobs:
+  determinism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: 取回并解密核心载荷
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
+        run: |
+          gh release download data-2026-12-06 --repo "${{ github.repository }}" \
+            --pattern 'payload_v1.15.0.tar.gz.enc' --dir /tmp/pl --clobber
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in /tmp/pl/payload_v1.15.0.tar.gz.enc -out /tmp/pl/payload.tar.gz -pass env:PAYLOAD_KEY
+          mkdir -p core && tar -xzf /tmp/pl/payload.tar.gz -C core
+          rm -f /tmp/pl/payload.tar.gz /tmp/pl/*.enc
+      - name: 依赖
+        run: |
+          python -m pip install -q --upgrade pip
+          grep -viE "^#|^[[:space:]]*$|ta-lib|pandas-ta|MetaTrader5|mcp-types" core/requirements.txt > /tmp/req.txt
+          cat requirements.txt >> /tmp/req.txt
+          echo "pyarrow>=14,<18" >> /tmp/req.txt
+          sort -u /tmp/req.txt -o /tmp/req.txt
+          python -m pip install -q -r /tmp/req.txt
+      - name: 取回数据
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download data-2026-12-06 --repo "${{ github.repository }}" \
+            --pattern 'sd_market_data.tar.gz' --dir /tmp/dl --clobber
+          mkdir -p data && tar -xzf /tmp/dl/sd_market_data.tar.gz -C data --strip-components=1
+      - name: 同输入跑两次
+        env:
+          MARKET_DATA_DIR: ${{ github.workspace }}/data
+          TIMESCALE_DSN: ''
+          PYTHONPATH: ${{ github.workspace }}/core
+        run: |
+          set -euo pipefail
+          for i in 1 2; do
+            python scripts/run_backtest.py --symbol ${{ inputs.symbol }} \
+              --source parquet --allow-fallback \
+              --start ${{ inputs.start }} --end ${{ inputs.end }} \
+              --decision-tf M5 --warmup-days 5 --match-tf M1 \
+              --tag det_$i --out-dir /tmp/det_$i 2>&1 | tail -5
+          done
+          A=$(find /tmp/det_1 -name '*.json' | head -1); B=$(find /tmp/det_2 -name '*.json' | head -1)
+          echo "A=$A"; echo "B=$B"
+          md5sum "$A" "$B"
+          H1=$(md5sum "$A" | cut -d' ' -f1); H2=$(md5sum "$B" | cut -d' ' -f1)
+          if [ "$H1" != "$H2" ]; then
+            echo "::error::❌ 同输入两次结果不同（$H1 vs $H2）⇒ 回测**不确定**，A/B 结论不可信"
+            python - <<'PY'
+import json, glob
+for p in sorted(glob.glob("/tmp/det_*/**/*.json", recursive=True)):
+    d = json.load(open(p)); m = d.get("money_report") or {}
+    print(" ", p, "trades=", m.get("closed_trades"), "net=", round(float(m.get("net_pnl") or 0), 2))
+PY
+            exit 1
+          fi
+          echo "✅ 确定性通过：两次报告逐字节相同（$H1）"
