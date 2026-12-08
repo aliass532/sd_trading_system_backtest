@@ -33,7 +33,12 @@ jobs:
           cat requirements.txt >> /tmp/req.txt
           echo "pyarrow>=14,<18" >> /tmp/req.txt
           sort -u /tmp/req.txt -o /tmp/req.txt
-          python -m pip install -q -r /tmp/req.txt
+          # 与 backtest.yml 完全一致的容错安装（曾因缺 fallback 在 pip 阶段 400+ 依赖处失败）
+          python -m pip install -q -r /tmp/req.txt \
+            || python -m pip install -q pandas numpy pyyaml pyarrow redis loguru orjson msgpack \
+                 tabulate tqdm rich psutil prometheus-client scipy python-dotenv structlog \
+                 pydantic pydantic-settings aiohttp
+          python -m pip install "pyarrow>=14,<18" 2>&1 | tail -2
       - name: 取回数据
         env:
           GH_TOKEN: ${{ github.token }}
