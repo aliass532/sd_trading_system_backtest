@@ -112,6 +112,28 @@ jobs:
         run: |
           for f in reports/*.json; do [ -f "$f" ] && python scripts/backtest_report_html.py "$f" -o "${f%.json}.html" || true; done
           ls -la reports/ || true
+      - name: 校验报告指纹(provenance 缺失即失败 ✗)
+        run: |
+          set -o pipefail
+          python - <<'PY'
+          import glob, json, sys
+          files = glob.glob("reports/*.json")
+          bad = []
+          for f in files:
+              try:
+                  d = json.load(open(f))
+              except Exception as e:
+                  bad.append(f"{f}: 解析失败 {e}"); continue
+              pv = d.get("provenance") or {}
+              if not pv.get("version"):
+                  bad.append(f"{f}: 缺 provenance.version（旧载荷？必须升级到 v1.15.0+）")
+              elif "exit_arm" not in pv:
+                  bad.append(f"{f}: 缺 provenance.exit_arm（无法判定口径）")
+          if bad:
+              print("\n".join("::error::" + b for b in bad))
+              sys.exit(1)
+          print(f"✅ 报告指纹齐全：{len(files)} 份")
+          PY
       - name: 校验结果(无 JSON 即失败 ✗)
         run: |
           n=$(ls reports/*.json 2>/dev/null | wc -l)
