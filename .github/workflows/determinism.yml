@@ -15,6 +15,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'   # ★ 必须与 backtest.yml 一致；缺此步 ⇒ 系统 py3.12 无 numba 轮子 ⇒ 源码构建失败
       - name: 取回并解密核心载荷
         env:
           GH_TOKEN: ${{ github.token }}
