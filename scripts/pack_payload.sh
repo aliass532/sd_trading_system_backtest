@@ -5,7 +5,7 @@
 set -euo pipefail
 CORE="${CORE:-/root/sd_trading_system}"
 BT="${BT:-/root/sd_trading_system_backtest}"
-OUT="${1:-payload_v1.14.3.tar.gz.enc}"
+OUT="${1:-payload_v1.15.0.tar.gz.enc}"
 : "${PAYLOAD_KEY:?必须设置 PAYLOAD_KEY（与 GitHub secret 同值）}"
 
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
