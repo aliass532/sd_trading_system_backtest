@@ -22,6 +22,7 @@ on:
       partial_pct: {description: "首次分批比例(默认0.5)", required: false, default: ""}
       trailing:    {description: "追踪止损(1=开 0=关 空=用引擎默认[关])", required: false, default: ""}
       tp_mult:     {description: "止盈 R 倍数(默认2.1; 如 1.75/3.0)", required: false, default: ""}
+      tp_spec:     {description: "spec 模式(1=对向区+RR>=2 默认; 0=旧口径)", required: false, default: ""}
 
 jobs:
   backtest:
@@ -88,6 +89,7 @@ jobs:
           #   导致「新出场口径」三臂实际仍在跑旧追踪，结果与对照臂逐笔相同。
           BT_EXIT_TRAILING: ${{ inputs.trailing }}
           ZONE_TP_FALLBACK_MULT: ${{ inputs.tp_mult }}
+          ZONE_TP_SPEC_MODE: ${{ inputs.tp_spec }}
         run: |
           set -o pipefail
           # 出场臂参数可见化（三臂实验排障：曾出现 env 未生效而结果与对照臂完全相同）

@@ -52,6 +52,7 @@ def main() -> int:
     ap.add_argument("--partial-r", default="")
     ap.add_argument("--partial-pct", default="")
     ap.add_argument("--tp-mult", default="")
+    ap.add_argument("--tp-spec", default="", help="1=对向区+RR>=2(spec); 0=旧口径")
     ap.add_argument("--trailing", default="")
     ap.add_argument("--spread-mult", default="1.0")
     ap.add_argument("--slip-pips", default="0.0")
@@ -88,7 +89,7 @@ def main() -> int:
               "warmup_days": a.warmup_days, "drive_every_min": "0", "match_tf": "M1",
               "spread_mult": a.spread_mult, "slip_pips": a.slip_pips, "tag": a.tag,
               "be_r": a.be_r, "partial_r": a.partial_r, "partial_pct": a.partial_pct,
-              "tp_mult": a.tp_mult, "trailing": a.trailing}
+              "tp_mult": a.tp_mult, "trailing": a.trailing, "tp_spec": a.tp_spec}
     body = json.dumps({"ref": "main", "inputs": inputs}).encode()
     req = urllib.request.Request(
         f"https://api.github.com/repos/{REPO}/actions/workflows/backtest.yml/dispatches",
