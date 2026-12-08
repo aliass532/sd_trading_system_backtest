@@ -432,12 +432,35 @@ def main() -> int:
     if not _sp:
         logger.error("❌ [影子/桥接路径] 未装配成功 ⇒ 该产物**不可用于实盘迁移**"
                      "(影子漏斗与桥接成交未模拟)")
+    # ── 实验指纹（版本 / 出场参数 / 成本 / 数据规模）──────────────────────────
+    # ★ 2026-12-08: CI 用的是**本仓**的 run_backtest.py（不是主仓脚本）⇒ 指纹必须在此实现，
+    #   否则 workflow 的"指纹门"会把所有报告判红（实测 #35 全 5 品种失败）。
+    _provenance = {}
+    try:
+        import subprocess as _sp2  # noqa: PLC0415
+        _provenance["version"] = str(getattr(__import__("sd_trading_system"), "version", "?"))
+        _provenance["git"] = _sp2.check_output(
+            ["git", "-C", str(_pathlib.Path(__file__).resolve().parents[1]),
+             "describe", "--tags", "--always", "--dirty"],
+            text=True, stderr=_sp2.DEVNULL).strip()
+    except Exception:  # noqa: BLE001
+        pass
+    _provenance["exit_arm"] = {k: os.getenv(k, "") for k in (
+        "BT_EXIT_BE_R", "BT_EXIT_PARTIAL_R", "BT_EXIT_PARTIAL_PCT", "BT_EXIT_TRAILING",
+        "ZONE_TP_FALLBACK_MULT", "ZONE_TP_DISP_ANCHOR", "ZONE_TP_USE_DETECTOR_OPP")}
+    _provenance["cost"] = {"commission_rate": os.getenv("BT_COMMISSION_RATE") or "",
+                           "swap_usd_per_lot_night": os.getenv("BT_SWAP_USD_PER_LOT_NIGHT") or ""}
+    try:
+        _provenance["rows"] = {k: int(len(v)) for k, v in (frames or {}).items() if v is not None}
+    except Exception:  # noqa: BLE001
+        _provenance["rows"] = {}
     result = {"symbol": args.symbol, "start": args.start, "end": args.end,
               # ★ 2026-09-24: 证据 schema —— 2 = 必带诚实性章节 + 影子/桥接装配标记
               #   (CI 门按此判定; 旧产物无此字段 ⇒ 不追溯, 但仍计入统计 ✓)
               "evidence_schema": 2,
               "money_report": report, "validation": validation,
-              "validation_missing": (not bool(validation)), "shadow_path_ok": _sp}
+              "validation_missing": (not bool(validation)), "shadow_path_ok": _sp,
+              "provenance": _provenance}
     # ★★ 2026-12-05 修复：容器内 `/app` 为只读（进程非 root）⇒ 原实现
     #   `out_dir.mkdir(exist_ok=True)` 直接 PermissionError，**回测跑完却拿不到报告**。
     #   现：优先 `--out-dir` / `BT_OUT_DIR`；默认 `reports/` 不可写则退到 `/data/backtest_reports`（可写卷）。
