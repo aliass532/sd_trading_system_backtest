@@ -61,12 +61,7 @@ jobs:
           H1=$(md5sum "$A" | cut -d' ' -f1); H2=$(md5sum "$B" | cut -d' ' -f1)
           if [ "$H1" != "$H2" ]; then
             echo "::error::❌ 同输入两次结果不同（$H1 vs $H2）⇒ 回测**不确定**，A/B 结论不可信"
-            python - <<'PY'
-import json, glob
-for p in sorted(glob.glob("/tmp/det_*/**/*.json", recursive=True)):
-    d = json.load(open(p)); m = d.get("money_report") or {}
-    print(" ", p, "trades=", m.get("closed_trades"), "net=", round(float(m.get("net_pnl") or 0), 2))
-PY
+            python scripts/report_summary.py
             exit 1
           fi
           echo "✅ 确定性通过：两次报告逐字节相同（$H1）"
