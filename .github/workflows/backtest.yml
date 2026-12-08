@@ -39,9 +39,9 @@ jobs:
           PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
         run: |
           gh release download data-2026-12-06 --repo "${{ github.repository }}" \
-            --pattern 'payload_v1.15.3.tar.gz.enc' --dir /tmp/pl --clobber
+            --pattern 'payload_v1.18.0.tar.gz.enc' --dir /tmp/pl --clobber
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
-            -in /tmp/pl/payload_v1.15.3.tar.gz.enc -out /tmp/pl/payload.tar.gz -pass env:PAYLOAD_KEY
+            -in /tmp/pl/payload_v1.18.0.tar.gz.enc -out /tmp/pl/payload.tar.gz -pass env:PAYLOAD_KEY
           mkdir -p core && tar -xzf /tmp/pl/payload.tar.gz -C core
           rm -f /tmp/pl/payload.tar.gz /tmp/pl/*.enc
           echo "载荷解包完成: $(ls core | tr '\n' ' ')"
