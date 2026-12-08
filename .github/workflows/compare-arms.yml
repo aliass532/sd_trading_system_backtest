@@ -1,0 +1,34 @@
+name: compare-arms
+# A/B 差异断言：两臂回测结果**必须真的不同**，否则判红（2026-12-08 复盘 P0）
+#   动机：曾 3 次出现"多臂结果逐笔相同"，根因均为参数未生效（env 空/极性反/cfg 装错类/默认漂移）。
+#   用法：Actions → compare-arms → 填两个 run 编号（见 backtest 运行列表）。
+on:
+  workflow_dispatch:
+    inputs:
+      run_a:      {description: "A 臂 run 编号(数字)", required: true}
+      run_b:      {description: "B 臂 run 编号(数字)", required: true}
+      allow_same: {description: "允许相同(1=仅告警, 排障用)", required: false, default: ""}
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: 取回两臂产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download ${{ inputs.run_a }} --repo "${{ github.repository }}" -D /tmp/arm_a -n 'backtest-*' || \
+            gh run download ${{ inputs.run_a }} --repo "${{ github.repository }}" -D /tmp/arm_a
+          gh run download ${{ inputs.run_b }} --repo "${{ github.repository }}" -D /tmp/arm_b -n 'backtest-*' || \
+            gh run download ${{ inputs.run_b }} --repo "${{ github.repository }}" -D /tmp/arm_b
+          echo "A: $(find /tmp/arm_a -name '*.json' | wc -l) 份报告"
+          echo "B: $(find /tmp/arm_b -name '*.json' | wc -l) 份报告"
+      - name: 差异断言
+        run: |
+          set -o pipefail
+          ARGS=""
+          [ "${{ inputs.allow_same }}" = "1" ] && ARGS="--allow-same"
+          python scripts/compare_arms.py /tmp/arm_a /tmp/arm_b $ARGS
