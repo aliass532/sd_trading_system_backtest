@@ -460,7 +460,10 @@ def main() -> int:
               "evidence_schema": 2,
               "money_report": report, "validation": validation,
               "validation_missing": (not bool(validation)), "shadow_path_ok": _sp,
-              "provenance": _provenance}
+              "provenance": _provenance,
+              # ★ 2026-12-08（P2 对账）: 影单生命周期计数 —— 与实盘"建单数"直接对账
+              #   （实盘 EURUSD 224 张/月；回测若只报成交数会被误读为"量少 10 倍"）
+              "order_stats": dict(getattr(bt, "order_stats", {}) or {})}
     # ★★ 2026-12-05 修复：容器内 `/app` 为只读（进程非 root）⇒ 原实现
     #   `out_dir.mkdir(exist_ok=True)` 直接 PermissionError，**回测跑完却拿不到报告**。
     #   现：优先 `--out-dir` / `BT_OUT_DIR`；默认 `reports/` 不可写则退到 `/data/backtest_reports`（可写卷）。
