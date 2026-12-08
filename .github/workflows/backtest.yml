@@ -20,7 +20,7 @@ on:
       be_r:        {description: "保本触发 R(默认1.0; 99=关闭保本)", required: false, default: ""}
       partial_r:   {description: "首次分批触发 R(默认2.0; 99=关闭分批)", required: false, default: ""}
       partial_pct: {description: "首次分批比例(默认0.5)", required: false, default: ""}
-      no_trailing: {description: "关闭追踪止损(1=关闭)", required: false, default: ""}
+      trailing:    {description: "追踪止损(1=开 0=关 空=用引擎默认[关])", required: false, default: ""}
       tp_mult:     {description: "止盈 R 倍数(默认2.1; 如 1.75/3.0)", required: false, default: ""}
 
 jobs:
@@ -83,7 +83,10 @@ jobs:
           # 语义修正（2026-12-07）：输入 `no_trailing=1` 表示**关闭**追踪
           #   ⇒ 必须映射成 BT_EXIT_TRAILING=0（此前直接透传 '1' ⇒ 追踪反而保持开启，
           #   导致"关保本"臂与对照臂结果完全相同 —— 实测 USDCAD/USDJPY 逐笔一致）
-          BT_EXIT_TRAILING: ${{ inputs.no_trailing == '1' && '0' || '1' }}
+          # 直接透传（空=不覆盖 ⇒ 用引擎默认；v1.14.3 默认=关闭）
+          # 历史坑: 曾用 `no_trailing=='1' && '0' || '1'` ⇒ 未指定时强制 '1'(开启)，
+          #   导致「新出场口径」三臂实际仍在跑旧追踪，结果与对照臂逐笔相同。
+          BT_EXIT_TRAILING: ${{ inputs.trailing }}
           ZONE_TP_FALLBACK_MULT: ${{ inputs.tp_mult }}
         run: |
           set -o pipefail
