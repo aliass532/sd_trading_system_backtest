@@ -6,7 +6,10 @@ Zero-copy and fail-closed by construction:
 * the core tree, its expected commit, the data batch and the output directory
   are all explicit arguments -- no sibling guessing, no ``core/`` snapshot,
   no payload, no environment fallback chain;
-* data is read only through the core repo's pinned batch reader, then adapted
+* data source is explicit and singular: ``--source json`` (auto/parquet/
+  timescale are loudly rejected, never fallen back to). Windows are read
+  only through the core repo's pinned JSON batch reader -- this repo parses
+  no bars itself -- then adapted
   by an explicit column mapping declared in the manifest. Wall-clock labels
   are carried unshifted (they are broker wall clock, NOT UTC; the engine's
   tz-aware contract is an encoding tag only, see manifest), gaps and NULL
@@ -158,6 +161,15 @@ def adapt(series, start: datetime, end: datetime):
         "window_fingerprint": canonical_sha256(
             [[b.key.open_wall.iso(), b.open, b.high, b.low, b.close, b.tickvol,
               b.spread_points_min] for b in bars]),
+        "source": getattr(series.provenance, "source", None),
+        "windows": [{"file": w.file, "index": w.index, "rows": w.rows,
+                     "bytes": w.bytes, "sha256": w.sha256,
+                     "content_sha256": w.content_sha256}
+                    for w in getattr(series.provenance, "windows", ())],
+        "gap_ledger_sha256": canonical_sha256(
+            [[g.after_open.iso(), g.before_open.iso(), g.missing_nominal_bars,
+              g.gap_seconds] for g in series.gaps()]),
+        "gap_segments_total": len(series.gaps()),
         "file": series.provenance.file, "file_sha256": series.provenance.sha256,
         "file_rows": series.provenance.rows, "file_bytes": series.provenance.bytes,
         "file_first_wall": series.provenance.first_wall.iso(),
@@ -212,20 +224,30 @@ def mechanism_counts(bt, symbol: str) -> dict:
     }
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
+    # One legal value on purpose: the source of every run is in argv and in
+    # the artifact, and a second source would need an explicit reviewed
+    # change here -- auto/parquet/timescale exit nonzero via choices.
+    ap.add_argument("--source", required=True, choices=("json",))
     ap.add_argument("--core-root", required=True)
     ap.add_argument("--expect-core-sha", required=True)
     ap.add_argument("--data-root", required=True)
     ap.add_argument("--batch-id", required=True)
-    ap.add_argument("--manifest-sha256", required=True)
+    ap.add_argument("--json-manifest", required=True,
+                    help="sanitized derived JSON manifest (core repo or asset copy)")
+    ap.add_argument("--json-manifest-sha256", required=True)
     ap.add_argument("--symbol", required=True)
     ap.add_argument("--start-wall", required=True, help="naive broker wall ISO, inclusive")
     ap.add_argument("--end-wall", required=True, help="naive broker wall ISO, exclusive")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--mode", choices=("probe", "run"), required=True)
     ap.add_argument("--label", required=True)
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    args = build_parser().parse_args()
     logging.basicConfig(level=logging.WARNING,
                         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
@@ -244,7 +266,7 @@ def main() -> int:
     os.chdir(core)  # core code reads some paths relatively; declared in manifest
     t0 = time.monotonic()
 
-    from research.clean_model.data8002 import BatchRef, SymbolScope, load_batch
+    from research.clean_model.data8002 import JsonBatchRef, SymbolScope, load_json_batch
     from research.clean_model.types import WallTimeframe
     import sd_trading_system
     from sd_trading_system.testing.dual_track_backtester import DualTrackBacktester
@@ -261,8 +283,9 @@ def main() -> int:
         raise GuardError("engine file differs from the pinned core commit blob")
 
     tfs = (WallTimeframe.M15, WallTimeframe.M1, WallTimeframe.H1, WallTimeframe.H4)
-    series = load_batch(
-        BatchRef(Path(args.data_root).resolve(), args.batch_id, args.manifest_sha256),
+    series = load_json_batch(
+        JsonBatchRef(Path(args.data_root).resolve(), args.batch_id,
+                     Path(args.json_manifest).resolve(), args.json_manifest_sha256),
         scope=SymbolScope.PRODUCTION_FIVE, symbols=(args.symbol,), timeframes=tfs)
     frames, data_info = {}, {}
     for tf in tfs:
@@ -285,8 +308,11 @@ def main() -> int:
                    "sha256": sha256_file(engine_file),
                    "equals_pinned_commit_blob": True},
         "config": config_hashes(core),
-        "data": {"root": str(Path(args.data_root).resolve()), "batch_id": args.batch_id,
-                 "manifest_sha256": args.manifest_sha256, "scope": "production_five",
+        "data": {"source": args.source, "root": str(Path(args.data_root).resolve()),
+                 "batch_id": args.batch_id,
+                 "json_manifest": str(Path(args.json_manifest).resolve()),
+                 "json_manifest_sha256": args.json_manifest_sha256,
+                 "scope": "production_five",
                  "adapter": ADAPTER_DECLARATION, "frames": data_info},
         "seed": "deterministic (no random process driven; validation Monte Carlo not called)",
     }

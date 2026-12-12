@@ -1,0 +1,81 @@
+name: json-validation
+# New JSON lane ONLY (old backtest/determinism/compare-arms are frozen).
+# NOT dispatchable yet: the preflight below fails closed until a reviewed
+# commit resolves, per ruling, (1) core source (encrypted whole-tree
+# snapshot vs private checkout) + its authentication, (2) JSON data asset
+# publication and its public/private ruling, (3) the formal sample/warmup
+# declaration. Hash pins are written here, never dispatch inputs: a
+# fillable pin is no pin. Formal backtests run here in the cloud; local
+# runs are through-checks only. No MARKET_*/DSN env is set, not even empty.
+
+on:
+  workflow_dispatch:
+
+env:
+  CORE_SOURCE: UNRESOLVED
+  CORE_SHA: UNRESOLVED
+  DATA_ASSET_PUBLISHED: UNRESOLVED
+  SAMPLE_DECLARATION: UNRESOLVED
+  BATCH_ID: market_data_mt5_official_8002_20261212
+  DATA_ASSET: market_data_mt5_official_8002_20261212_production5_M1-M15-H1-H4_json.tar.gz
+  DATA_ASSET_SHA256: e0266eb6dc88fddad85673ca21db0fbaa8e28174aa475c3d21e95468dde49786
+  JSON_MANIFEST_SHA256: 58d8664a13e490abf93e14d79f29a58ea6c93734f6352fd15ee46b36512b86c5
+
+jobs:
+  json-validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Fail closed until core/asset/sample rulings land
+        run: |
+          for v in CORE_SOURCE CORE_SHA DATA_ASSET_PUBLISHED SAMPLE_DECLARATION; do
+            if [ "${!v}" = "UNRESOLVED" ]; then
+              echo "::error::$v is UNRESOLVED; this workflow is prepared, not dispatchable"
+              exit 1
+            fi
+          done
+      - uses: actions/checkout@v4
+      # Core acquisition step is intentionally absent: snapshot-vs-checkout
+      # and its authentication are unruled. The ruled step must materialize
+      # the core tree at $RUNNER_TEMP/core at exactly $CORE_SHA (the driver
+      # re-verifies HEAD/clean tree; a snapshot without .git needs the
+      # driver's snapshot guard first) and must not rename/rewrite sources.
+      - name: Core tree must already be materialized by the ruled step
+        run: test -d "$RUNNER_TEMP/core/.git"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install core requirements (no Parquet engine for data)
+        run: |
+          python -m pip install --upgrade pip
+          grep -viE "^#|^[[:space:]]*$|ta-lib|pandas-ta|MetaTrader5|mcp-types" \
+            "$RUNNER_TEMP/core/requirements.txt" > /tmp/req.txt
+          python -m pip install -r /tmp/req.txt
+      - name: Download JSON data asset and verify both hash layers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo "${{ github.repository }}" \
+            --pattern "$DATA_ASSET" --dir /tmp/dl
+          echo "$DATA_ASSET_SHA256  /tmp/dl/$DATA_ASSET" | sha256sum -c -
+          mkdir -p data && tar -xzf "/tmp/dl/$DATA_ASSET" -C data
+          echo "$JSON_MANIFEST_SHA256  data/json_batch_manifest.json" | sha256sum -c -
+          test -z "$(find data -name '*.parquet' -print -quit)"
+      # Symbol/window come from the ruled SAMPLE_DECLARATION in the enabling
+      # commit, not from dispatch inputs. The driver re-hashes every window,
+      # refuses forbidden env, and writes provenance (hashes/counts only,
+      # no bars, no configuration values) into the result artifact.
+      - name: Run JSON validation driver
+        run: |
+          echo "::error::sample arguments are set by the enabling reviewed commit"
+          exit 1
+          python scripts/run_local_validation.py --source json \
+            --core-root "$RUNNER_TEMP/core" --expect-core-sha "$CORE_SHA" \
+            --data-root "$GITHUB_WORKSPACE/data" --batch-id "$BATCH_ID" \
+            --json-manifest "$GITHUB_WORKSPACE/data/json_batch_manifest.json" \
+            --json-manifest-sha256 "$JSON_MANIFEST_SHA256" \
+            --mode run --out-dir "$GITHUB_WORKSPACE/reports/json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: json-validation-provenance
+          path: reports/json/result.json

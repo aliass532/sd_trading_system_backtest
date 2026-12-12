@@ -66,3 +66,15 @@ python scripts/run_backtest.py --symbol EURUSD --source parquet --allow-fallback
 
 Actions → `backtest` → Run workflow（参数：`start/end/decision_tf/warmup_days`）。
 数据来自本仓库 Release 的 `sd_market_data.tar.gz`。
+
+## JSON 数据链与旧栈冻结（2026-12-13）
+
+回测数据改为 JSON：新验证驱动 `scripts/run_local_validation.py` 只有
+`--source json` 一个合法源（`auto`/`parquet`/`timescale` 响亮拒绝，无任何
+回退），行情只经主仓单一权威读者读分窗 JSON.gz，本仓不解析 bar、不含策略
+源码/常数/凭据。正式回测去 GitHub 云端，本地仅通过性验证。
+
+旧栈**冻结**：`scripts/run_backtest.py`、旧 workflows
+（`backtest`/`determinism`/`compare-arms`）、旧载荷与旧数据资产不扩展、
+不给它加 `json` 选项、不产可引用数字；删除须独立理由逐项裁决。新云端
+workflow `json-validation.yml` 在核心来源/资产/样本裁决前 fail-closed。

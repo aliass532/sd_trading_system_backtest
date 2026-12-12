@@ -97,3 +97,34 @@ class AdapterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JsonSourceTests(unittest.TestCase):
+    BASE = ["--core-root", "/c", "--expect-core-sha", "x", "--data-root", "/d",
+            "--batch-id", "b", "--json-manifest", "/d/m.json",
+            "--json-manifest-sha256", "0" * 64, "--symbol", "FAKE",
+            "--start-wall", "2026-01-01T00:00:00",
+            "--end-wall", "2026-01-02T00:00:00", "--out-dir", "/o",
+            "--mode", "probe", "--label", "t"]
+
+    def test_source_json_is_the_only_legal_value(self):
+        args = drv.build_parser().parse_args(["--source", "json"] + self.BASE)
+        self.assertEqual(args.source, "json")
+        for bad in (["--source", "parquet"], ["--source", "auto"],
+                    ["--source", "timescale"], []):  # missing is also red
+            with self.assertRaises(SystemExit) as cm:
+                drv.build_parser().parse_args(bad + self.BASE)
+            self.assertNotEqual(cm.exception.code, 0)
+
+    def test_no_fallback_or_bar_parsing_in_this_repo_driver(self):
+        src = (Path(__file__).resolve().parents[1]
+               / "scripts" / "run_local_validation.py").read_text()
+        for banned in ("read_parquet", "pyarrow", "market_store", "gzip",
+                       "load_batch(", "--allow-fallback", "TIMESCALE_DSN="):
+            self.assertNotIn(banned, src, banned)
+        self.assertIn("load_json_batch", src)
+
+    def test_old_stack_freeze_note_present(self):
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        self.assertIn("冻结", readme)
+        self.assertIn("--source json", readme)
