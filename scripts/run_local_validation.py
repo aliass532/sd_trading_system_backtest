@@ -126,7 +126,9 @@ def loaded_core_modules(core: Path) -> dict:
     out = {}
     for name, mod in sorted(sys.modules.items()):
         f = getattr(mod, "__file__", None)
-        if f and Path(f).resolve().is_relative_to(core) and Path(f).suffix == ".py":
+        if (f and Path(f).resolve().is_relative_to(core)
+                and not Path(f).resolve().is_relative_to(core / ".venv")
+                and Path(f).suffix == ".py"):
             out[name] = {"path": str(Path(f).resolve().relative_to(core)),
                          "sha256": sha256_file(Path(f))}
     return out
