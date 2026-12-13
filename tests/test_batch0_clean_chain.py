@@ -398,5 +398,25 @@ class PassthroughAndLedgerTests(unittest.TestCase):
                 source, filename="scripts/newchain.py"), [], source)
 
 
+    def test_bt0_01_r11_kind_travels_through_the_language_is_red(self):
+        for source in (
+                "import os\nC=type('C',(),dict(os.__dict__))\nclass D(C):\n pass\nD().system(cmd)\n",
+                "import os\nC=type('C',(),dict(os.__dict__))\nclass D(C):\n def f(self):\n  return super().system(cmd)\n",
+                "import os\nfrom collections import ChainMap\nChainMap({},os.__dict__).parents['system'](cmd)\n",
+                "import os\nfrom collections import ChainMap\nChainMap(os.__dict__).new_child({})['system'](cmd)\n",
+                "import os\ndict.fromkeys(['o'],os)['o'].system(cmd)\n",
+                "import os\ndict(zip(os.__dict__.keys(),os.__dict__.values()))['system'](cmd)\n",
+                "import os\nfrom types import SimpleNamespace\nSimpleNamespace().__class__(**os.__dict__).system(cmd)\n",
+                "import os\ng={}.get\ng('x',dict(os.__dict__))['system'](cmd)\n",
+                "import os\ndict(list(os.__dict__.items())*1)['system'](cmd)\n",
+        ):
+            self.assertTrue(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), source)
+        for source in ("x=dict(zip(record.__dict__.keys(),record.__dict__.values()))['window']\n",
+                       "C=type('C',(),{'window':1})\nclass D(C):\n pass\nD().window\n"):
+            self.assertEqual(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), [], source)
+
+
 if __name__ == "__main__":
     unittest.main()

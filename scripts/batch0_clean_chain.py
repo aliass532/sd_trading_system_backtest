@@ -244,6 +244,27 @@ def _dangerous(resolved: str) -> bool:
 # ``setattr``.  Still not covered, by name: ``types.new_class`` exec
 # bodies, ``namedtuple``/``make_dataclass`` field defaults, ``ChainMap``
 # ``.maps`` elements and ``copy.copy`` -- the stated limits below.
+# R11 (the R10 language/standard-library axis): a kind still stopped at
+# the consumers the branches named -- a class STATEMENT inheriting a
+# built class (and ``super()``), the class of an empty constructed
+# object, ``ChainMap.new_child``/``parents``, ``fromkeys``, items
+# repeated or in a set, ``zip(keys, values)``, a stored bound lookup.
+# The fix is by kind, not by spelling list: every mapping (literal,
+# constructed, derived) is one kind carrying its namespace spaces,
+# literal entries and class, so its bound methods, views and derived
+# mappings exist however reached; a constructed object carries its
+# class (empty included), so ``__class__``/``type(x)`` reflect back to
+# the constructor or metaclass; a class statement binds its name to its
+# bases' kinds beside an empty class, and ``super`` resolves to them;
+# a literal attribute/item lookup (``getattr``, ``attrgetter``,
+# ``__getattribute__``, ``methodcaller``, unbound twin, ``get``) is the
+# same attribute/subscript node judged by the same code; sequence
+# reconstruction keeps a mapping or view through repetition, slicing,
+# set operations and ``zip`` of matching keys and values.  The limits
+# named above and below are unchanged: ``types.new_class`` exec bodies,
+# ``namedtuple``/``make_dataclass`` field defaults, ``ChainMap.maps``
+# elements, ``copy.copy``, computed names, container elements beyond a
+# literal mapping's own entries, caller callables and genexp producers.
 #
 # A computed, concatenated or decoded name, a container element (a
 # sequence or dict stored in a name, star/
@@ -260,7 +281,13 @@ def _dangerous(resolved: str) -> bool:
 _OS_ALIASES = {"posix": "os", "nt": "os"}
 _MAP_METHODS = ("get", "pop", "setdefault", "__getitem__", "copy",
                 "update", "__setitem__", "__ior__", "__or__", "__ror__",
-                "items")
+                "items", "keys", "values", "new_child", "__iter__",
+                "__reversed__")
+# R11: the mapping methods whose result is that mapping again (a copy,
+# its pairs, a merge, a ChainMap child), and the lookup methods whose
+# result is an entry or a default.  One family, every spelling.
+_MAP_DERIVED = ("copy", "items", "__or__", "__ior__", "__ror__", "new_child")
+_MAP_LOOKUPS = ("get", "pop", "setdefault", "__getitem__")
 _MAP_TYPES = ("dict", "MappingProxyType", "Mapping", "MutableMapping",
               "OrderedDict", "defaultdict", "Counter", "UserDict",
               "ChainMap")   # R8: every stdlib mapping twin, not four
@@ -308,6 +335,18 @@ def _classify(chain: str) -> tuple:
     if leaf == "__class__" and receiver \
             and _classify(receiver)[0] == "mapping":
         return ("chain", "dict")   # type(c.__dict__) / c.__dict__.__class__
+    if leaf == "__class__" and receiver.rsplit(".", 1)[-1] in \
+            _MAP_TYPES + _SEQUENCE_BUILTINS + ("object", "type", "str",
+                                               "SimpleNamespace", "Namespace",
+                                               "ABCMeta", "super"):
+        return ("lookup", "type", "type")   # a class's class is its metaclass
+    if leaf == "parents" and receiver and _classify(receiver)[0] == "mapping":
+        return _classify(receiver)
+    if leaf == "fromkeys" and receiver:
+        # R11: a classmethod of every mapping type (and of a mapping
+        # instance), never an unbound receiver-first method.
+        head = receiver.rsplit(".", 1)[-1]
+        return ("fromkeys", head if head in _MAP_TYPES else "dict", c)
     if leaf == "SimpleNamespace" or c == "argparse.Namespace":
         return ("ctor", leaf, c)   # R10: namespace object constructor
     if leaf in _MAP_METHODS and receiver:
@@ -340,8 +379,12 @@ def _classify(chain: str) -> tuple:
         return ("sequence", leaf, c)      # R8: by kind, never spelling
     if leaf in _CONTEXTS and receiver in ("", "contextlib"):
         return ("context", leaf, c)
-    if c in ("type", "builtins.type"):
-        return ("lookup", "type", c)
+    if c in ("type", "builtins.type") or leaf == "ABCMeta":
+        return ("lookup", "type", c)   # ABCMeta(name, bases, ns) is type(...)
+    if c in ("super", "builtins.super"):
+        return ("lookup", "super", c)
+    if leaf in ("chain", "islice", "cycle", "from_iterable") and "itertools" in c:
+        return ("lookup", f"itertools.{leaf}", c)
     return ("chain", c)
 
 
@@ -363,14 +406,152 @@ def _literal_class(expr) -> str:
     return ""
 
 
+def _map_parts(value):
+    """(namespace spaces, literal entries) of a mapping-like kind."""
+    if value[0] == "mapping":
+        return (value[1],), ()
+    if value[0] in ("builtmap", "built"):
+        return value[1], value[2]
+    return None
+
+
+def _as_map(spaces, entries, klass=""):
+    """One mapping kind (R11): its spaces, entries and class, beside a
+    plain namespace mapping per space so every older consumer -- merges,
+    spreads, lookups, writes -- judges the same value."""
+    spaces = tuple(dict.fromkeys(spaces))
+    entries = tuple(dict.fromkeys(entries))
+    return [("builtmap", spaces, entries, klass, "")] + [
+        ("mapping", o, f"{o}.__dict__" if o else "__builtins__")
+        for o in spaces]
+
+
+def _combine_maps(exprs, bindings, klass=""):
+    """The mapping several mapping/pairs expressions make together."""
+    spaces, entries = [], []
+    for expr in exprs:
+        for value in _values(expr, bindings):
+            parts = _map_parts(value) if value[0] != "built" else None
+            if parts:
+                spaces.extend(parts[0])
+                entries.extend(parts[1])
+        entries.extend(_entries(expr, bindings))
+    return _as_map(spaces, entries, klass)
+
+
+def _item_values(spaces, entries, name, bindings):
+    """What one literal key of a mapping can be: its entry, or that
+    name in each namespace space it carries."""
+    return [v for key, expr in entries if key == name
+            for v in _values(expr, bindings)] + [
+        _classify(f"{o}.{name}" if o else name) for o in spaces]
+
+
+def _class_of(value):
+    """The class a typed value plainly is an instance of (R11), so a
+    constructor is reachable through any of its instances -- empty
+    included -- and a class through its metaclass."""
+    if value[0] == "built":
+        if value[3] == "type":
+            return [("lookup", "type", "type")]
+        if value[3] == "instance":
+            return [("built", value[1], value[2], "type", "")]
+        return [_classify(value[3])] if value[3] else []
+    if value[0] == "builtmap":
+        return [_classify(value[3])] if value[3] else [("chain", "dict")]
+    if value[0] == "mapping":
+        return [("chain", "dict")]
+    if value[0] in ("ctor", "lookup", "sequence", "factory", "context") \
+            or value[-1].rsplit(".", 1)[-1] in _MAP_TYPES \
+            + _SEQUENCE_BUILTINS + ("object", "type", "str", "ABCMeta"):
+        return [("lookup", "type", "type")]
+    return []
+
+
+def _attr_of_value(value, attr, bindings):
+    """One attribute of one typed value (R11): the single place a dotted
+    attribute, a literal ``getattr``/``attrgetter``/``__getattribute__``
+    and a ``methodcaller`` all read through."""
+    if attr == "__call__":
+        # g.__call__ is g; type.__call__(C, ...) instantiates C.
+        return [("typecall", "", "")] if value[:2] == ("lookup", "type") \
+            else [value]
+    if attr == "__new__":
+        return [("new", value, "")]
+    if attr in ("__getattribute__", "__getattr__"):
+        found = [("boundattr", value, "")]
+        if value[0] in ("ctor",) or value[:2] == ("lookup", "type") or \
+                value[-1].rsplit(".", 1)[-1] in _MAP_TYPES \
+                + _SEQUENCE_BUILTINS + ("object", "type", "str", "ABCMeta",
+                                        "__class__", "ModuleType"):
+            found.append(("lookup", f"object.{attr}", ""))  # unbound, 2 args
+        return found
+    if attr == "__class__":
+        return _class_of(value)
+    if value[0] == "built":
+        spaces, entries = value[1], value[2]
+        if attr == "__dict__":
+            return _as_map(spaces, entries)
+        if attr == "__base__" and value[3] in ("type", "instance"):
+            return [("built", spaces, entries, "type", "")]
+        return _item_values(spaces, entries, attr, bindings)
+    if value[0] == "builtmap":
+        spaces, entries, klass = value[1], value[2], value[3]
+        if attr in _MAP_METHODS:
+            return [("builtmethod", attr, spaces, entries, klass, "", "")]
+        if attr == "fromkeys":
+            return [("fromkeys", klass if klass in _MAP_TYPES else "dict", "")]
+        if attr in ("data", "parents"):   # UserDict.data / ChainMap.parents
+            return _as_map(spaces, entries, klass)
+        if attr == "maps":
+            return []               # ChainMap.maps elements: stated limit
+        return _item_values(spaces, entries, attr, bindings)
+    if value[0] == "mapping":
+        if attr in ("data", "parents"):
+            return [value]
+        if attr == "fromkeys":
+            return [("fromkeys", "dict", "")]
+        if attr in _MAP_METHODS:
+            return [("mapmethod", attr, value[1], f"{value[2]}.{attr}")]
+        return [_classify(f"{value[1]}.{attr}" if value[1] else attr)]
+    if value[0] == "view" and attr == "mapping":
+        return _as_map(value[2], value[3])   # dict_keys.mapping is the dict
+    if attr == "fromkeys":
+        head = value[-1].rsplit(".", 1)[-1]
+        return [("fromkeys", head if head in _MAP_TYPES else "dict", "")]
+    found = [_classify(f"{value[-1]}.{attr}")] if value[-1] else []
+    if attr in _MAP_METHODS and value[0] == "chain":
+        # An unseen receiver's mapping method is still that method:
+        # cfg.get('x', default) can return the default (R10, by kind).
+        found.append(("builtmethod", attr, (), (), "", "", ""))
+    return found
+
+
+_RESOLVING = set()
+
+
 def _values(node, bindings) -> list:
-    """Every typed value an expression can statically be (R6)."""
+    """Every typed value an expression can statically be (R6).  A
+    self-referential entry (a dict holding a lookup of itself, flat
+    bindings included) resolves to nothing further, never for ever."""
+    key = (id(node), id(bindings))
+    if key in _RESOLVING:
+        return []
+    _RESOLVING.add(key)
+    try:
+        return _values_inner(node, bindings)
+    finally:
+        _RESOLVING.discard(key)
+
+
+def _values_inner(node, bindings) -> list:
     if isinstance(node, ast.Name):
         found = list(bindings.get(node.id) or [_classify(node.id)])
-        # R8: a namespace mapping merged into globals()/locals() binds
-        # every bare name it holds, conservatively.
-        found.extend(_classify(f"{v[1]}.{node.id}" if v[1] else node.id)
-                     for v in bindings.get("", ()) if v[0] == "mapping")
+        # R8/R11: a mapping merged into globals()/locals() binds every
+        # bare name it holds, its literal entries included.
+        found.extend(v for m in bindings.get("", ())
+                     if m[0] in ("mapping", "builtmap")
+                     for v in _item_values(*_map_parts(m), node.id, bindings))
     elif isinstance(node, (ast.NamedExpr, ast.Starred, ast.Await)):
         found = _values(node.value, bindings)
     elif isinstance(node, ast.IfExp):
@@ -381,70 +562,53 @@ def _values(node, bindings) -> list:
         # Attribute bindings are conservative by name (class/instance/
         # self/setattr), so ``C().o`` is seen even though ``C()`` is not.
         found = list(bindings.get(f".{node.attr}", ()))
-        # R8: a namespace mapping merged into an instance namespace
-        # (update/|= /__dict__ assignment) binds its attributes, by name
-        # like every attribute binding here.
-        found.extend(_classify(f"{v[1]}.{node.attr}" if v[1] else node.attr)
-                     for v in bindings.get(".", ()) if v[0] == "mapping")
+        found.extend(v for m in bindings.get(".", ())
+                     if m[0] in ("mapping", "builtmap")
+                     for v in _item_values(*_map_parts(m), node.attr,
+                                           bindings))
         if node.attr == "__class__" and _literal_class(node.value):
             found.append(_classify(_literal_class(node.value)))
         for value in _values(node.value, bindings):
-            if node.attr == "__call__":
-                found.append(value)   # g.__call__ is g, getter included
-            elif value[0] in ("built", "builtmap"):
-                # R10: a constructed object reads by the same criterion
-                # as the namespace it was built from; its __dict__ is
-                # that namespace mapping (plus its literal entries).
-                spaces, entries = value[1], value[2]
-                if value[0] == "builtmap" and node.attr in _MAP_METHODS:
-                    found.append(("builtmethod", node.attr, spaces,
-                                  entries, ""))
-                elif node.attr == "__dict__" or \
-                        (value[0] == "builtmap" and node.attr == "data"):
-                    found.append(("builtmap", spaces, entries, ""))
-                    found.extend(("mapping", o, f"{o}.__dict__" if o
-                                  else "__builtins__") for o in spaces)
-                else:
-                    found.extend(v for name, expr in entries
-                                 if name == node.attr
-                                 for v in _values(expr, bindings))
-                    found.extend(_classify(f"{o}.{node.attr}" if o
-                                           else node.attr) for o in spaces)
-            elif value[0] == "mapping" and node.attr == "data":
-                found.append(value)   # UserDict.data is the mapping
-            elif value[0] == "mapping" and node.attr == "__class__":
-                found.append(("chain", "dict"))
-            elif value[0] == "mapping":
-                # A mapping's own __getattribute__ reads the mapping
-                # object (its update), not the namespace it holds.
-                found.append(("mapmethod", node.attr, value[1],
-                              f"{value[2]}.{node.attr}")
-                             if node.attr in _MAP_METHODS else
-                             _classify(f"{value[2]}.{node.attr}")
-                             if node.attr in ("__getattribute__",
-                                              "__getattr__") else
-                             _classify(f"{value[1]}.{node.attr}"
-                                       if value[1] else node.attr))
-            elif value[-1]:
-                found.append(_classify(f"{value[-1]}.{node.attr}"))
+            for held in _attr_of_value(value, node.attr, bindings):
+                if held[0] == "builtmethod" and isinstance(node.value, ast.Name):
+                    held = held[:5] + (node.value.id, "")  # a stored writer's dict
+                found.append(held)
     elif isinstance(node, ast.Dict):
-        found = [v for key, value in zip(node.keys, node.values)
-                 if key is None for v in _values(value, bindings)
-                 if v[0] == "mapping"]        # {**os.__dict__} is a copy
+        # R11: a literal mapping is the mapping kind, entries and all,
+        # so ``{'o': os}.items()``, ``{}.get`` and ``{**ns}`` are one.
+        spaces, entries = [], list(_entries(node, bindings))
+        for key, value in zip(node.keys, node.values):
+            if key is None:
+                for m in _values(value, bindings):
+                    if m[0] in ("mapping", "builtmap"):
+                        spaces.extend(_map_parts(m)[0])
+                        entries.extend(_map_parts(m)[1])
+        found = _as_map(spaces, entries, "dict")
     elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         found = [v for elt in node.elts if isinstance(elt, ast.Starred)
                  for v in _values(elt.value, bindings)
-                 if v[0] == "mapping"]   # [*ns.items()] is its pairs
+                 if v[0] in ("mapping", "builtmap", "view")]
     elif isinstance(node, ast.BinOp) and isinstance(
-            node.op, (ast.BitOr, ast.Add)):
+            node.op, (ast.BitOr, ast.Add, ast.Sub, ast.BitAnd, ast.BitXor)):
+        # A merge, a pairs concatenation and a view set operation are
+        # that mapping again (R11).
+        sides = [_values(side, bindings) for side in (node.left, node.right)]
+        maps = [v for side in sides for v in side
+                if v[0] in ("mapping", "builtmap")]
+        found = _as_map([o for v in maps for o in _map_parts(v)[0]],
+                        [e for v in maps for e in _map_parts(v)[1]]) \
+            if maps else []
+        found.extend(v for side in sides for v in side if v[0] == "view")
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        # list(ns.items()) * 1 and 1 * list(ns.items()) (R11).
         found = [v for side in (node.left, node.right)
-                 for v in _values(side, bindings) if v[0] == "mapping"]
+                 for v in _values(side, bindings)
+                 if v[0] in ("mapping", "builtmap", "view")]
     elif isinstance(node, (ast.Call, ast.Subscript)):
         found = _call_values(node, bindings)
     else:
         return []
     return list(dict.fromkeys(found))
-
 
 def _call_variants(node, bindings) -> list:
     """One call normaliser (R8): every call a node can statically be.
@@ -475,7 +639,7 @@ def _call_variants(node, bindings) -> list:
         # R9: entries AND kind -- a namespace spread stays as a residual
         # ``**`` next to whatever literal entries it also carries.
         residual = [kw] if kw.arg is None and any(
-            v[0] == "mapping" for v in _values(kw.value, bindings)) else []
+            v[0] in ("mapping", "builtmap") for v in _values(kw.value, bindings)) else []
         options = [[ast.keyword(arg=name, value=expr)
                     for name, expr in entries] + residual
                    for entries in _mappings(kw.value, bindings)] \
@@ -526,166 +690,317 @@ def _context_values(expr, bindings) -> list:
 
 
 def _constructed(call, bindings) -> list:
-    """The built object one ordinary construction makes (R10), or ``[]``.
+    """The built object one ordinary construction makes (R10/R11).
 
     ``types.SimpleNamespace`` / ``argparse.Namespace`` (however bound:
-    from-import, alias, stored, ``getattr``) from their keywords and
-    residual ``**``, and three-argument ``type(name, bases, mapping)``
-    from its class mapping and any built base.  One kind carries the
-    namespace spaces and literal entries, so attribute, subscript,
-    lookup, ``vars`` and instantiation judge it like the namespace
-    itself; the spaces' own chains travel beside it.
+    from-import, alias, stored, ``getattr``, an instance's ``__class__``)
+    from their keywords and residual ``**``, and three-argument
+    ``type(name, bases, mapping)`` -- ``ABCMeta`` and a class's own
+    metaclass included -- from its class mapping and any base.  The kind
+    carries the namespace spaces, literal entries AND its class, empty
+    construction included, so ``__class__``/``type(x)`` reflect back; a
+    base that is itself a constructor or mapping type travels beside it
+    (a ``dict`` subclass constructs mappings).
     """
     found = []
     for value in _values(call.func, bindings):
-        spaces, entries = [], []
+        spaces, entries, inherited = [], [], []
         if value[0] == "ctor":
             exprs = [kw.value for kw in call.keywords if kw.arg is None]
             entries = [(kw.arg, kw.value) for kw in call.keywords if kw.arg]
+            klass = value[-1]
         elif value[0] == "lookup" and value[1] == "type" \
                 and len(call.args) >= 3:
             exprs = [call.args[2]]
             entries = _entries(call.args[2], bindings)
-            for _m, _o, elts, _x in _sequences(call.args[1], bindings):
-                for elt in elts:
-                    for base in _values(elt, bindings):
-                        if base[0] == "built":
-                            spaces.extend(base[1])
-                            entries.extend(base[2])
+            klass = "type"
+            bases = call.args[1]
+            elts = [e for _m, _o, es, _x in _sequences(bases, bindings)
+                    for e in es] or [bases]
+            for elt in elts:
+                for base in _values(elt, bindings):
+                    if base[0] == "built":
+                        spaces.extend(base[1])
+                        entries.extend(base[2])
+                    elif base[0] in ("ctor", "lookup") or \
+                            base[-1].rsplit(".", 1)[-1] in _MAP_TYPES:
+                        inherited.append(base)
         else:
             continue
-        spaces.extend(v[1] for expr in exprs
-                      for v in _values(expr, bindings) if v[0] == "mapping")
+        for expr in exprs:
+            for m in _values(expr, bindings):
+                if m[0] in ("mapping", "builtmap"):
+                    spaces.extend(_map_parts(m)[0])
+                    entries.extend(_map_parts(m)[1])
         spaces = tuple(dict.fromkeys(spaces))
-        entries = tuple(dict.fromkeys(entries))
-        if spaces or entries:
-            found.append(("built", spaces, entries, ""))
-            found.extend(_classify(o) for o in spaces if o)
+        found.append(("built", spaces, tuple(dict.fromkeys(entries)),
+                      klass, ""))
+        found.extend(_classify(o) for o in spaces if o)
+        found.extend(inherited)
     return found
 
 
-def _call_values(node, bindings) -> list:
-    found = []
-    if isinstance(node, ast.Call):
-        for node in _call_variants(node, bindings):
-            if isinstance(node.func, ast.Attribute) \
-                    and node.func.attr == "__enter__":
-                found.extend(v for e in _context_values(node.func.value,
-                                                        bindings)
-                             for v in _values(e, bindings))
-            if isinstance(node.func, ast.Attribute) \
-                    and node.func.attr in ("__or__", "__ior__", "__ror__"):
-                # ``{} | ns`` spelled as a call: the plain receiver has
-                # no namespace kind, the merged mapping still travels.
-                found.extend(v for e in [node.func.value] + node.args[:1]
-                             for v in _values(e, bindings)
-                             if v[0] == "mapping")
-            for value in _values(node.func, bindings):
-                leaf = value[-1].rsplit(".", 1)[-1]
-                if value[0] == "lookup" and value[1] in ("vars", "globals",
-                                                          "locals"):
-                    if value[1] == "vars" and node.args:
-                        found.extend(("mapping", v[-1], f"{v[-1]}.__dict__")
-                                     for v in _values(node.args[0], bindings)
-                                     if v[-1])
-                        found.extend(("builtmap", v[1], v[2], "")
-                                     for v in _values(node.args[0], bindings)
-                                     if v[0] == "built")
-                    else:
-                        found.append(("mapping", "", "__builtins__"))
-                elif value[0] == "lookup" and value[1] == "type" \
-                        and len(node.args) == 1:
-                    found.extend(_classify(f"{c}.__class__")
-                                 for c in _chains(node.args[0], bindings))
-                    if _literal_class(node.args[0]):
-                        found.append(_classify(_literal_class(node.args[0])))
-                elif value[0] == "built":
-                    found.append(value)   # instantiating a built class
-                    found.extend(_classify(o) for o in value[1] if o)
-                elif value[0] == "builtmethod" and value[1] in (
-                        "copy", "items", "__or__", "__ior__", "__ror__"):
-                    found.append(("builtmap", value[2], value[3], ""))
-                    found.extend(("mapping", o, f"{o}.__dict__" if o
-                                  else "__builtins__") for o in value[2])
-                    found.extend(v for e in node.args[:1]
-                                 for v in _values(e, bindings)
-                                 if v[0] == "mapping")
-                elif value[0] == "sequence" and value[1] in (
-                        "tuple", "list", "set", "frozenset", "iter",
-                        "reversed", "sorted", "filter") and node.args:
-                    # list(ns.items()) / tuple(ns.items()): the pairs,
-                    # reconstructed, are still that namespace (R10).
-                    source = node.args[1] if value[1] == "filter" \
-                        and len(node.args) > 1 else node.args[0]
-                    found.extend(v for v in _values(source, bindings)
-                                 if v[0] in ("mapping", "builtmap"))
-                elif value[0] == "factory":
-                    # The raw literal argument expressions travel with
-                    # the getter: a methodcaller is judged, and writes,
-                    # by the method it calls with them (R8).
-                    found.append(("getter", value[1], tuple(node.args),
-                                  tuple((kw.arg, kw.value)
-                                        for kw in node.keywords), ""))
-                elif value[0] == "getter" and value[1] == "methodcaller" \
-                        and value[2] and _literal(value[2][0]) in (
-                            "copy", "items", "__or__", "__ior__", "__ror__") \
-                        and node.args:
-                    # The receiver's namespace, and for a merge the
-                    # merged one's too (R9).
-                    found.extend(v for e in [node.args[0]] + list(value[2][1:])
-                                 for v in _values(e, bindings)
-                                 if v[0] == "mapping")
-                elif value[0] == "mapmethod" and value[1] in (
-                        "copy", "items", "__or__", "__ior__", "__ror__"):
-                    found.append(("mapping", value[2],
-                                  f"{value[2]}.__dict__" if value[2]
-                                  else "__builtins__"))
-                    found.extend(v for e in node.args[:1]
-                                 for v in _values(e, bindings)
-                                 if v[0] == "mapping")
-                elif value[0] == "lookup" and value[1] in (
-                        "dict.copy", "dict.items", "dict.__or__",
-                        "dict.__ior__", "dict.__ror__", "operator.or_",
-                        "operator.ior"):
-                    found.extend(v for e in node.args[:2]
-                                 for v in _values(e, bindings)
-                                 if v[0] == "mapping")
-                elif leaf in _MAP_TYPES and value[0] == "chain":
-                    # dict(vars(os)), ChainMap/Counter/UserDict(os.__dict__),
-                    # dict(**d): a copy of a namespace is that namespace.
-                    exprs = (node.args[1:] if leaf == "defaultdict"
-                             else node.args) + [kw.value for kw in node.keywords
-                                                if kw.arg is None]
-                    found.extend(v for e in exprs
-                                 for v in _values(e, bindings)
-                                 if v[0] == "mapping")
-            found.extend(_constructed(node, bindings))
-            # R10: what a lookup can return besides the looked-up value
-            # -- the default of get/pop/setdefault/getattr, bound,
-            # unbound, plain-receiver or methodcaller spelled.
-            defaults = []
-            if isinstance(node.func, ast.Attribute) and node.func.attr in (
-                    "get", "pop", "setdefault"):
-                at = 2 if _leaf(node.func.value) in _MAP_TYPES else 1
-                defaults += node.args[at:at + 1]
-            for value in _values(node.func, bindings):
-                if value[0] in ("mapmethod", "builtmethod") and value[1] in (
-                        "get", "pop", "setdefault"):
-                    defaults += node.args[1:2]
-                elif value[0] == "lookup" and (value[1] == "getattr"
-                                                or value[1] in (
-                        "dict.get", "dict.pop", "dict.setdefault")):
-                    defaults += node.args[2:3]
-                elif value[0] == "getter" and value[1] == "methodcaller" \
-                        and value[2] and _literal(value[2][0]) in (
-                        "get", "pop", "setdefault"):
-                    defaults += list(value[2][2:3])
-            found.extend(v for e in defaults
-                         for v in _values(e, bindings))
-            found.extend(_found_values(node, bindings))
-        return list(dict.fromkeys(found))
-    return _found_values(node, bindings)
+def _synthetic_attr(expr, name):
+    return ast.Attribute(value=expr, attr=name, ctx=ast.Load())
 
+
+def _map_method_values(method, spaces, entries, klass, args, bindings):
+    """What one mapping method call can return (R11), bound, unbound,
+    ``methodcaller`` or stored: a derived mapping, a keys/values view,
+    or an entry -- the default is added by the caller."""
+    if method in _MAP_DERIVED:
+        others = list(args[:1]) if method in ("__or__", "__ior__", "__ror__",
+                                              "new_child") else []
+        merged = _combine_maps(others, bindings) if others else []
+        found = _as_map(
+            list(spaces) + [o for v in merged if v[0] == "builtmap"
+                            for o in v[1]],
+            list(entries) + [e for v in merged if v[0] == "builtmap"
+                             for e in v[2]], klass)
+        if method == "items":
+            found.append(("view", "items", tuple(spaces), tuple(entries), ""))
+        return found
+    if method in ("keys", "values", "__iter__", "__reversed__"):
+        return [("view", "values" if method == "values" else "keys",
+                 tuple(spaces), tuple(entries), "")]
+    if method in _MAP_LOOKUPS and args and _literal(args[0]):
+        return _item_values(spaces, entries, _literal(args[0]), bindings)
+    return []
+
+
+def _paired_kind(args, bindings):
+    """``zip`` of one mapping's keys and values is its pairs (R11);
+    a literal zip is its literal entries.  Keys and values must be the
+    same mapping's, so an unrelated zip stays ordinary."""
+    if len(args) < 2:
+        return []
+    def sides(expr, want):
+        out = []
+        for value in _values(expr, bindings):
+            if value[0] == "view" and value[1] == want:
+                out.append((value[2], value[3]))
+            elif want == "keys" and value[0] in ("mapping", "builtmap"):
+                out.append(_map_parts(value))
+        return out
+    found = []
+    for spaces, entries in sides(args[0], "keys"):
+        for other_spaces, other_entries in sides(args[1], "values"):
+            if (spaces and spaces == other_spaces) or \
+                    (entries and entries == other_entries) or \
+                    (set(spaces) & set(other_spaces)):
+                found.extend(_as_map(list(spaces) + list(other_spaces),
+                                     list(entries) + list(other_entries)))
+    return found
+
+
+def _fromkeys_values(klass, args, bindings):
+    """``dict.fromkeys(['o'], os)`` and its twins (R11): literal keys,
+    however sequenced, each holding the one value."""
+    if not args:
+        return []
+    names = []
+    if isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+        names = list(args[0].value)
+    for _m, _o, elts, _x in _sequences(args[0], bindings):
+        names.extend(_literal(e) for e in elts if _literal(e))
+    for value in _values(args[0], bindings):
+        if value[0] == "view":
+            names.extend(name for name, _e in value[3])
+        elif value[0] == "builtmap":
+            names.extend(name for name, _e in value[2])
+    held = args[1] if len(args) > 1 else ast.Constant(None)
+    return _as_map((), [(name, held) for name in dict.fromkeys(names)], klass)
+
+
+def _call_values(node, bindings) -> list:
+    if isinstance(node, ast.Subscript):
+        if isinstance(node.slice, ast.Slice):
+            return [v for v in _values(node.value, bindings)
+                    if v[0] in ("mapping", "builtmap", "view")]
+        found = _found_values(node, bindings)
+        if _literal(node.slice):
+            for value in _values(node.value, bindings):
+                if value[0] in ("mapping", "builtmap"):
+                    found.extend(_item_values(*_map_parts(value),
+                                              _literal(node.slice), bindings))
+        return list(dict.fromkeys(found))
+    # R11: a zero-argument ``super()`` was bound by the collector to the
+    # enclosing class statement's bases, by this node's identity.
+    contextual = list(bindings.get(f" super:{id(node)}", ()))
+    found = list(contextual)
+    for node in _call_variants(node, bindings):
+        if isinstance(node.func, ast.Attribute) \
+                and node.func.attr == "__enter__":
+            found.extend(v for e in _context_values(node.func.value,
+                                                    bindings)
+                         for v in _values(e, bindings))
+        if isinstance(node.func, ast.Attribute) \
+                and node.func.attr in ("__or__", "__ior__", "__ror__"):
+            # ``{} | ns`` spelled as a call, either side plain.
+            exprs = [node.func.value] + node.args[:1]
+            if any(v[0] in ("mapping", "builtmap") for e in exprs
+                   for v in _values(e, bindings)):
+                found.extend(_combine_maps(exprs, bindings))
+        for value in _values(node.func, bindings):
+            leaf = value[-1].rsplit(".", 1)[-1]
+            if value[0] == "typecall" and node.args:
+                found.extend(_call_values(ast.Call(
+                    func=node.args[0], args=list(node.args[1:]),
+                    keywords=node.keywords), bindings))
+            elif value[0] == "new" and node.args:
+                # object.__new__(C), C.__new__(C), type.__new__(type, ...)
+                if value[1][:2] == ("lookup", "type") and len(node.args) >= 4:
+                    found.extend(_constructed(ast.Call(
+                        func=ast.Name(id="type", ctx=ast.Load()),
+                        args=list(node.args[1:4]), keywords=[]), bindings))
+                for target in _values(node.args[0], bindings):
+                    if target[0] == "built":
+                        found.append(("built", target[1], target[2],
+                                      "instance" if target[3] == "type"
+                                      else target[3], ""))
+                        found.extend(_classify(o) for o in target[1] if o)
+                    elif target[0] == "ctor":
+                        found.append(("built", (), (), target[-1], ""))
+                    elif target[-1].rsplit(".", 1)[-1] in _MAP_TYPES:
+                        found.extend(_as_map(
+                            (), (), target[-1].rsplit(".", 1)[-1]))
+            elif value[0] == "boundattr" and node.args and _literal(node.args[0]):
+                found.extend(_attr_of_value(value[1], _literal(node.args[0]),
+                                            bindings))
+            elif value[0] == "fromkeys":
+                found.extend(_fromkeys_values(value[1], node.args, bindings))
+            elif value[0] == "lookup" and value[1] in ("vars", "globals",
+                                                      "locals"):
+                if value[1] == "vars" and node.args:
+                    for v in _values(node.args[0], bindings):
+                        if v[0] == "built":
+                            found.extend(_as_map(v[1], v[2]))
+                        elif v[-1]:
+                            found.append(("mapping", v[-1],
+                                          f"{v[-1]}.__dict__"))
+                else:
+                    found.append(("mapping", "", "__builtins__"))
+            elif value[0] == "lookup" and value[1] == "type" \
+                    and len(node.args) == 1:
+                classes = [c for v in _values(node.args[0], bindings)
+                           for c in _class_of(v)]
+                if _literal_class(node.args[0]):
+                    classes.append(_classify(_literal_class(node.args[0])))
+                found.extend(classes or [_classify(f"{c}.__class__")
+                                         for c in _chains(node.args[0],
+                                                          bindings)])
+            elif value[0] == "lookup" and value[1] == "super" and node.args:
+                # super(D, self) reads D's bases, which D's kind carries.
+                found.extend(_values(node.args[0], bindings))
+            elif value[0] == "lookup" and value[1].startswith("itertools."):
+                exprs = list(node.args[:2]) + [e for a in node.args[:1]
+                                               for _m, _o, es, _x in
+                                               _sequences(a, bindings)
+                                               for e in es]
+                found.extend(v for e in exprs
+                             for v in _values(e, bindings)
+                             if v[0] in ("mapping", "builtmap", "view"))
+            elif value[0] == "lookup" and (value[1] == "getattr"
+                                            or value[1].startswith("object.")) \
+                    and len(node.args) >= 2 and _literal(node.args[1]):
+                # A literal lookup is the dotted attribute (R11).
+                found.extend(_values(_synthetic_attr(
+                    node.args[0], _literal(node.args[1])), bindings))
+            elif value[0] == "lookup" and value[1].startswith("dict.") \
+                    and node.args:
+                # An unbound twin is the bound method (R11).
+                found.extend(_call_values(ast.Call(
+                    func=_synthetic_attr(node.args[0], value[1][5:]),
+                    args=list(node.args[1:]), keywords=node.keywords),
+                    bindings))
+            elif value[0] == "lookup" and value[1] == "operator.getitem" \
+                    and len(node.args) >= 2:
+                found.extend(_call_values(ast.Subscript(
+                    value=node.args[0], slice=node.args[1],
+                    ctx=ast.Load()), bindings))
+            elif value[0] == "lookup" and value[1] in ("operator.or_",
+                                                        "operator.ior"):
+                found.extend(_combine_maps(list(node.args[:2]), bindings))
+            elif value[0] == "built":
+                # Instantiating a built class; an instance's class is it.
+                found.append(("built", value[1], value[2],
+                              "instance" if value[3] == "type" else value[3],
+                              ""))
+                found.extend(_classify(o) for o in value[1] if o)
+            elif value[0] == "builtmethod":
+                found.extend(_map_method_values(value[1], value[2], value[3],
+                                                value[4], node.args, bindings))
+            elif value[0] == "mapmethod":
+                found.extend(_map_method_values(value[1], (value[2],), (),
+                                                "", node.args, bindings))
+            elif value[0] == "sequence" and value[1] == "zip":
+                found.extend(_paired_kind(node.args, bindings))
+                literal = [e for entries in _mappings(
+                    ast.Call(func=node.func, args=node.args,
+                             keywords=[]), bindings) for e in entries]
+                if literal:
+                    found.extend(_as_map((), literal))
+            elif value[0] == "sequence" and value[1] in (
+                    "tuple", "list", "set", "frozenset", "iter",
+                    "reversed", "sorted", "filter") and node.args:
+                # list(ns.items()), set(pairs), tuple(d.keys()): the
+                # mapping or view, reconstructed, is still that (R10/R11).
+                source = node.args[1] if value[1] == "filter" \
+                    and len(node.args) > 1 else node.args[0]
+                found.extend(v for v in _values(source, bindings)
+                             if v[0] in ("mapping", "builtmap", "view"))
+            elif value[0] == "factory":
+                found.append(("getter", value[1], tuple(node.args),
+                              tuple((kw.arg, kw.value)
+                                    for kw in node.keywords), ""))
+            elif value[0] == "getter" and node.args:
+                # A stored getter applied is the node it spells (R11):
+                # attrgetter an attribute, itemgetter a subscript, a
+                # methodcaller the method call with its own arguments.
+                names = [_literal(a) for a in value[2]]
+                if value[1] == "methodcaller" and names and names[0]:
+                    found.extend(_call_values(ast.Call(
+                        func=_synthetic_attr(node.args[0], names[0]),
+                        args=list(value[2][1:]),
+                        keywords=[ast.keyword(arg=k, value=e)
+                                  for k, e in value[3]]), bindings))
+                elif value[1] == "attrgetter":
+                    found.extend(v for name in names if name
+                                 for v in _values(_synthetic_attr(
+                                     node.args[0], name), bindings))
+                elif value[1] == "itemgetter":
+                    found.extend(v for a in value[2]
+                                 for v in _call_values(ast.Subscript(
+                                     value=node.args[0], slice=a,
+                                     ctx=ast.Load()), bindings))
+            elif leaf in _MAP_TYPES and value[0] == "chain":
+                # dict(vars(os)), ChainMap(ns, {}), UserDict(o=os),
+                # dict(**d), an empty twin: one mapping kind (R11).
+                exprs = (node.args[1:] if leaf == "defaultdict"
+                         else node.args) + [kw.value for kw in node.keywords
+                                            if kw.arg is None]
+                merged = _combine_maps(list(exprs), bindings, leaf)
+                entries = [e for v in merged if v[0] == "builtmap"
+                           for e in v[2]] + [(kw.arg, kw.value)
+                                              for kw in node.keywords if kw.arg]
+                found.extend(_as_map(
+                    [o for v in merged if v[0] == "builtmap" for o in v[1]],
+                    entries, leaf))
+        found.extend(_constructed(node, bindings))
+        # R10/R11: what a lookup can return besides the looked-up value
+        # -- the default of get/pop/setdefault/getattr, bound (stored
+        # included, since a plain mapping's method is a kind), unbound
+        # or methodcaller spelled through the synthetic call above.
+        defaults = []
+        for value in _values(node.func, bindings):
+            if value[0] in ("mapmethod", "builtmethod") and value[1] in (
+                    "get", "pop", "setdefault"):
+                defaults += node.args[1:2]
+            elif value[0] == "lookup" and value[1] == "getattr":
+                defaults += node.args[2:3]
+        found.extend(v for e in defaults for v in _values(e, bindings))
+        found.extend(_found_values(node, bindings))
+    return list(dict.fromkeys(found))
 
 def _found_values(node, bindings) -> list:
     found = []
@@ -738,7 +1053,7 @@ def _lookups(node, bindings=None) -> list:
         return [(v[1], _literal(node.slice)) for v in values
                 if v[0] == "mapping"] + \
             [(o, _literal(node.slice)) for v in values
-             if v[0] == "builtmap" for o in v[1] or (None,)]
+             if v[0] == "builtmap" for o in v[1]]   # entries read as values
     if isinstance(node, ast.Match):
         # A namespace mapping pattern is a literal lookup no tree walk
         # sees, like a class pattern's keyword attribute.
@@ -792,8 +1107,13 @@ def _lookups(node, bindings=None) -> list:
                 found.append((value[2], _literal(args[0])))
             elif kind == "builtmethod" and value[1] in (
                     "get", "pop", "setdefault", "__getitem__") and args:
-                found.extend((o, _literal(args[0]))
-                             for o in value[2] or (None,))
+                found.extend((o, _literal(args[0])) for o in value[2])
+            elif kind == "boundattr" and args:
+                held = value[1]
+                receivers = list(_map_parts(held)[0]) \
+                    if held[0] in ("mapping", "builtmap", "built") else \
+                    [held[-1]] if held[-1] else [None]
+                found.extend((r, _literal(args[0])) for r in receivers)
             elif kind == "attrmethod" and args:
                 found.append((value[1], _literal(args[0])))
             elif kind == "lookup" and (value[1] == "getattr"
@@ -805,7 +1125,9 @@ def _lookups(node, bindings=None) -> list:
                     and value[1] not in ("dict.copy", "dict.update",
                                          "dict.__setitem__", "dict.__ior__",
                                          "dict.__or__", "dict.__ror__",
-                                         "dict.items") \
+                                         "dict.items", "dict.keys",
+                                         "dict.values", "dict.new_child",
+                                         "dict.__iter__", "dict.__reversed__") \
                     and len(args) >= 2:
                 found.extend((r, _literal(args[1]))
                              for r in mappings(args[0]) or [None])
@@ -894,6 +1216,20 @@ def _sequences(expr, bindings) -> list:
                 and call.func.attr in ("keys", "__iter__") and not call.args:
             found.extend((False, o, e, x) for _m, o, e, x in
                          _sequences(call.func.value, bindings))
+        if isinstance(call.func, ast.Attribute) and not call.args \
+                and call.func.attr in ("keys", "values", "items", "__iter__"):
+            # A literal-entry mapping's views are literal sequences, so
+            # unpacking, loops and zip read them like any other (R11).
+            entries = _entries(call.func.value, bindings)
+            if entries and not any(v[0] == "mapping" for v in
+                                   _values(call.func.value, bindings)):
+                elts = tuple(ast.Constant(name) if call.func.attr in
+                             ("keys", "__iter__") else expr
+                             if call.func.attr == "values" else
+                             ast.Tuple(elts=[ast.Constant(name), expr],
+                                       ctx=ast.Load())
+                             for name, expr in entries)
+                found.append((False, True, elts, True))
         for value in _values(call.func, bindings):
             if value[0] != "sequence":
                 continue
@@ -994,9 +1330,13 @@ def _mappings(expr, bindings) -> list:
 
 
 def _entries(expr, bindings) -> list:
+    found = [(name, value) for entries in _mappings(expr, bindings)
+             for name, value in entries]
+    if not isinstance(expr, ast.Dict):   # a dict literal is its own source
+        found.extend(e for v in _values(expr, bindings)
+                     if v[0] in ("builtmap", "built") for e in v[2])
     return list({(name, id(value)): (name, value)
-                 for entries in _mappings(expr, bindings)
-                 for name, value in entries}.values())
+                 for name, value in found}.values())
 
 
 def _align(targets, elts, starred, exact: bool) -> list:
@@ -1054,7 +1394,8 @@ def _match_pairs(pattern, subject, bindings) -> list:
                          if _literal(key) in known
                          for p in _match_pairs(one, known[_literal(key)],
                                                bindings))
-        if any(v[0] == "mapping" for v in _values(subject, bindings)):
+        if any(v[0] in ("mapping", "builtmap")
+               for v in _values(subject, bindings)):
             found.extend(p for key, one in
                          zip(pattern.keys, pattern.patterns)
                          if _literal(key)
@@ -1111,7 +1452,8 @@ def _merge_pairs(receiver, arg, bindings) -> list:
     that namespace's names (``"."``/``""`` markers), into a plain name
     or attribute that target is the namespace (``d.update(os.__dict__)``
     is ``os.__dict__`` for every later lookup)."""
-    if not any(v[0] == "mapping" for v in _values(arg, bindings)):
+    if not any(v[0] in ("mapping", "builtmap")
+               for v in _values(arg, bindings)):
         return []
     spaces = [v for v in _values(receiver, bindings) if v[0] == "mapping"]
     if spaces:
@@ -1190,8 +1532,8 @@ def _call_writes(node, bindings) -> list:
                 if value[1] in ("update", "__ior__"):
                     found.extend(("" if not value[2] else ".", expr)
                                  for expr in _merge_exprs(args, node.keywords)
-                                 if any(v[0] == "mapping" for v in
-                                        _values(expr, bindings)))
+                                 if any(v[0] in ("mapping", "builtmap")
+                                        for v in _values(expr, bindings)))
             elif value[0] == "builtmethod" and value[1] in (
                     "update", "__ior__", "setdefault", "__setitem__"):
                 entries = _update_entries(args, node.keywords, bindings) \
@@ -1199,11 +1541,20 @@ def _call_writes(node, bindings) -> list:
                     [(_literal(args[0]), args[1])] if len(args) >= 2 \
                     and _literal(args[0]) else []
                 found.extend((f".{name}", expr) for name, expr in entries)
+                if value[5] and entries:
+                    found.append((value[5], ast.Dict(
+                        keys=[ast.Constant(name) for name, _e in entries],
+                        values=[e for _n, e in entries])))
+                if value[5] and value[1] in ("update", "__ior__"):
+                    found.extend((value[5], expr)
+                                 for expr in _merge_exprs(args, node.keywords)
+                                 if any(v[0] in ("mapping", "builtmap")
+                                        for v in _values(expr, bindings)))
                 if value[1] in ("update", "__ior__"):
                     found.extend((".", expr)
                                  for expr in _merge_exprs(args, node.keywords)
-                                 if any(v[0] == "mapping" for v in
-                                        _values(expr, bindings)))
+                                 if any(v[0] in ("mapping", "builtmap")
+                                        for v in _values(expr, bindings)))
             elif value[0] == "lookup" and value[1] in (
                     "dict.update", "dict.__ior__", "operator.ior",
                     "dict.setdefault", "dict.__setitem__") and args:
@@ -1254,7 +1605,7 @@ def _collect(tree):
     while defaults, decorators, bases and annotations are evaluated in
     the containing one.
     """
-    pairs, imports = [], []
+    pairs, imports, classes = [], [], []
 
     def declared(body):
         names, stack = set(), list(body)
@@ -1286,8 +1637,29 @@ def _collect(tree):
                     [kw.value for kw in node.keywords] + \
                     list(getattr(node, "type_params", ())):
                 visit(expr, mirror)
+            # R11: a class statement binds its name to its bases' kinds
+            # beside an empty class; self/cls and the __class__ cell of
+            # its methods are that class, and super() its bases.
+            pairs.append(("class", node, node, mirror))
+            pairs.append(("bind", "__class__",
+                          ast.Name(id=node.name, ctx=ast.Load()), None))
+            for stmt in node.body:
+                fn = stmt if isinstance(stmt, (ast.FunctionDef,
+                                               ast.AsyncFunctionDef)) else \
+                    stmt.value if isinstance(stmt, ast.Assign) and \
+                    isinstance(stmt.value, ast.Lambda) else None
+                if fn is not None and not any(
+                        _leaf(d) == "staticmethod"
+                        for d in getattr(fn, "decorator_list", ())):
+                    args = fn.args.posonlyargs + fn.args.args
+                    if args:
+                        pairs.append(("bind", args[0].arg,
+                                      ast.Name(id=node.name, ctx=ast.Load()),
+                                      None))
+            classes.append(node)
             for stmt in node.body:
                 visit(stmt, declared(node.body))
+            classes.pop()
             return
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for expr in list(node.decorator_list) + \
@@ -1341,6 +1713,9 @@ def _collect(tree):
                 node.value, None))
         elif isinstance(node, ast.Call):
             pairs.append(("call", node, node, None))  # writes, typed
+            if isinstance(node.func, ast.Name) and node.func.id == "super" \
+                    and not node.args and classes:
+                pairs.append(("bases", f" super:{id(node)}", classes[-1], None))
         for child in ast.iter_child_nodes(node):
             visit(child, mirror)
 
@@ -1376,7 +1751,8 @@ def _collect(tree):
         if _write_pairs(node, {}) or _leaf(node.func) in (
                 "call", "setattr", "setitem", "update", "setdefault",
                 "__setitem__", "__setattr__", "__ior__", "ior",
-                "__call__", "SimpleNamespace", "Namespace", "type"):
+                "__call__", "SimpleNamespace", "Namespace", "type",
+                "__class__", "ABCMeta"):
             return True
         if isinstance(node.func, ast.Name):
             return node.func.id in bound
@@ -1407,7 +1783,8 @@ def _propagate_aliases(bindings: dict, pairs: list) -> dict:
             if target == ".__dict__":   # direct namespace assignment
                 yield from ((f".{name}", expr)
                             for name, expr in _entries(value, bindings))
-                if any(v[0] == "mapping" for v in _values(value, bindings)):
+                if any(v[0] in ("mapping", "builtmap")
+                       for v in _values(value, bindings)):
                     yield ".", value
             yield target, value
         elif isinstance(target, (ast.Tuple, ast.List)):
@@ -1425,10 +1802,32 @@ def _propagate_aliases(bindings: dict, pairs: list) -> dict:
                 if space[0] == "mapping":     # vars(c)['o'] / globals()['o']
                     yield (_literal(target.slice) if not space[1]
                            else f".{_literal(target.slice)}"), value
+                elif space[0] in ("builtmap", "chain") and isinstance(
+                        target.value, (ast.Name, ast.Attribute)):
+                    # d['o'] = os: the dict holds that entry (R11).
+                    held = ast.Dict(
+                        keys=[ast.Constant(_literal(target.slice))],
+                        values=[value])
+                    yield (target.value.id if isinstance(target.value, ast.Name)
+                           else f".{target.value.attr}"), held
 
     def resolve(kind, target, value):
         """One collected task, through the one normaliser of its kind."""
-        if kind == "iter":
+        if kind in ("class", "bases"):
+            name = target.name if kind == "class" else target
+            if kind == "class":
+                yield name, ast.Call(
+                    func=ast.Name(id="type", ctx=ast.Load()),
+                    args=[ast.Constant(name),
+                          ast.Tuple(elts=[], ctx=ast.Load()),
+                          ast.Dict(keys=[], values=[])], keywords=[])
+            for base in value.bases:
+                elts = [e for _m, _o, es, _x in
+                        _sequences(base.value, bindings) for e in es] \
+                    if isinstance(base, ast.Starred) else [base]
+                for elt in elts:
+                    yield name, elt
+        elif kind == "iter":
             for _m, _o, elts, _x in _sequences(value, bindings):
                 for elt in elts:
                     yield from flatten(target, elt)
@@ -1450,14 +1849,14 @@ def _propagate_aliases(bindings: dict, pairs: list) -> dict:
                     if space[0] == "mapping":
                         yield from (((f".{name}" if space[1] else name), e)
                                     for name, e in _entries(value, bindings))
-                        if any(v[0] == "mapping"
+                        if any(v[0] in ("mapping", "builtmap")
                                for v in _values(value, bindings)):
                             yield ("" if not space[1] else "."), value
         else:
             yield from flatten(target, value)
 
     for name in _LOOKUP_BUILTINS + _BANNED_BUILTINS + _SEQUENCE_BUILTINS \
-            + ("object", "dict", "type", "setattr"):
+            + ("object", "dict", "type", "setattr", "super"):
         bindings.setdefault(name, (_classify(name),))
     for _ in range(len(pairs) + 2):
         changed = False
