@@ -77,11 +77,19 @@ class PassthroughAndLedgerTests(unittest.TestCase):
     def test_bt0_02_declaration_passthrough_verifies_hash_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "declaration.json"
-            path.write_text('{"fixture": true}\n')
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            # R2: declaration_sha256 is the core canonical-JSON hash, so a
+            # pretty-printed file keeps its identity; file bytes are named
+            # separately.
+            path.write_text(json.dumps({"fixture": True, "n": 1}, indent=2) + "\n")
+            digest = hashlib.sha256(json.dumps(
+                {"fixture": True, "n": 1}, sort_keys=True,
+                separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
             ref = b0.declaration_ref(path, digest)
-            self.assertEqual(ref, {"declaration_file": "declaration.json",
-                                   "declaration_sha256": digest})
+            self.assertEqual(ref["declaration_sha256"], digest)
+            self.assertEqual(ref["declaration_file"], "declaration.json")
+            self.assertNotEqual(ref["declaration_file_sha256"], digest)
+            with self.assertRaises(b0.CleanChainError):  # file hash is not the pin
+                b0.declaration_ref(path, ref["declaration_file_sha256"])
             self.assertNotIn(tmp, json.dumps(ref))
             for bad in ("0" * 64, digest[:12], "", digest.upper()):
                 with self.assertRaises(b0.CleanChainError):
@@ -116,6 +124,39 @@ class PassthroughAndLedgerTests(unittest.TestCase):
             with self.assertRaises(b0.CleanChainError):
                 b0.append_ledger_row(ledger, {"fixture_label": "no chain"})
             self.assertEqual(len(ledger.read_text().splitlines()), 1)
+
+
+    def test_bt0_01_r2_relative_subprocess_nested_are_red(self):
+        for source in ("from . import run_backtest\n",
+                       "from .run_backtest import main\n",
+                       "import subprocess\nsubprocess.run(['python', 'scripts/run_backtest.py'])\n",
+                       "import os\nos.system('python scripts/run_backtest.py')\n",
+                       "x = 'sd_trading_system.testing'\n"):
+            self.assertTrue(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), source)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(ROOT / "scripts", root / "scripts",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            (root / "scripts" / "nested").mkdir()
+            (root / "scripts" / "nested" / "evil.py").write_text("import run_backtest\n")
+            self.assertTrue(any("nested/evil.py" in p
+                                for p in b0.check_freeze_gate(root)))
+
+    def test_bt0_04_r2_edited_history_and_tail_removal_are_red(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "run_ledger.jsonl"
+            first = _row(None, "one"); b0.append_ledger_row(ledger, first)
+            second = _row(first["record_sha256"], "two")
+            b0.append_ledger_row(ledger, second)
+            lines = ledger.read_text().splitlines()
+            edited = json.loads(lines[0]); edited["fixture_label"] = "EDITED"
+            ledger.write_text(json.dumps(edited) + "\n" + lines[1] + "\n")
+            with self.assertRaises(b0.CleanChainError):   # whole chain checked
+                b0.append_ledger_row(ledger, _row(second["record_sha256"], "x"))
+            ledger.write_text(lines[0] + "\n")            # tail removed
+            with self.assertRaises(b0.CleanChainError):
+                b0.append_ledger_row(ledger, _row(first["record_sha256"], "x"))
 
 
 if __name__ == "__main__":
