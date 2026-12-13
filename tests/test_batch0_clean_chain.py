@@ -204,5 +204,48 @@ class PassthroughAndLedgerTests(unittest.TestCase):
                 b0.declaration_ref(path, digest)
 
 
+    def test_bt0_01_r4_process_mechanism_surface_is_red(self):
+        for source in (
+                "import asyncio\nasyncio.create_subprocess_exec(p)\n",
+                "import asyncio\nasyncio.create_subprocess_shell(c)\n",
+                "from asyncio import create_subprocess_shell as c\n",
+                "loop.subprocess_exec(f)\n",
+                "from concurrent.futures import ProcessPoolExecutor\n"
+                "ProcessPoolExecutor().submit(f)\n",
+                "import concurrent.futures as cf\ncf.ProcessPoolExecutor()\n",
+                "import os\ngetattr(os, 'system')(cmd)\n",
+                "import os\ngetattr(os, 'execv')(p, [p])\n",
+                "import os\nos.__dict__['spawnv']\n",
+                "import os\nf = os.execv\n",
+                "import os\no = os\no.system(cmd)\n",
+                "import helpers\nhelpers.run_backtest()\n",
+        ):
+            self.assertTrue(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), source)
+        for source in ("import json\nx = json.dumps({})\n",
+                       "import asyncio\nasyncio.sleep(1)\n",
+                       "from concurrent.futures import ThreadPoolExecutor\n"):
+            self.assertEqual(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), [], source)
+
+    def test_bt0_04_r4_mixed_book_and_loose_anchor_are_red(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "runs.jsonl"
+            first = _row(None, "one"); b0.append_ledger_row(ledger, first)
+            other = {"trial_label": "t", "extra": 1,
+                     "previous_record_sha256": first["record_sha256"]}
+            other["record_sha256"] = hashlib.sha256(json.dumps(
+                other, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False).encode()).hexdigest()
+            with self.assertRaises(b0.CleanChainError):   # second row shape
+                b0.append_ledger_row(ledger, other)
+            self.assertTrue(b0.verify_ledger_rows(
+                [first, other],
+                anchor={"rows": 2, "head_record_sha256": other["record_sha256"]}))
+            self.assertTrue(b0.verify_ledger_rows(
+                [first], anchor={"rows": 1.0,
+                                 "head_record_sha256": first["record_sha256"]}))
+
+
 if __name__ == "__main__":
     unittest.main()

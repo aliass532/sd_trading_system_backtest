@@ -16,7 +16,12 @@ why it carries isolation markers, produces mechanism counts only, and may
 not be imported by the new chain.  Static limits: computed module names
 (string concatenation, decoding, ``getattr`` with a computed name) and
 callables handed in by a caller are not caught.  Bindings are
-resolved, so aliases/from-imports are not a way around it (R3).
+resolved, so aliases/from-imports are not a way around it (R3), and the
+process surface is enumerated by mechanism (R4, same registry as the
+core gate): subprocess/multiprocessing/pty/ctypes, the os
+exec/spawn/posix_spawn/fork families, asyncio subprocess entry points
+and the concurrent.futures process pool, as references, assignment
+aliases and literal lookups alike.
 
 BT0-02: a declaration passes through as a file name plus a verified hash.
 Its semantics are validated in the core repo; pins never arrive through a
@@ -71,10 +76,25 @@ _BANNED_MODULES = ("importlib", "runpy", "pkgutil", "subprocess", "pty",
 # Process spawning in ordinary spellings (R2/R3: subprocess, aliased and
 # from-imported os.system/exec, pty.spawn running an old script were
 # green).  The new chain spawns nothing.
-_DANGEROUS = {"os.system", "os.popen", "os.posix_spawn", "os.posix_spawnp",
-              "os.fork", "os.startfile"}
-_OLD_LEAVES = {name.rsplit(".", 1)[-1] for name in _BANNED_PREFIXES} | \
-    {"testing", "replay", "simulation"}
+_DANGEROUS = {"os.system", "os.startfile",
+              "asyncio.create_subprocess_exec",
+              "asyncio.create_subprocess_shell",
+              "concurrent.futures.ProcessPoolExecutor"}
+_PROCESS_MODULES = ("subprocess", "multiprocessing", "pty", "ctypes",
+                    "asyncio.subprocess", "concurrent.futures.process")
+_PROCESS_FAMILIES = ("os.exec", "os.spawn", "os.posix_spawn", "os.fork",
+                     "os.popen")   # execv/execlpe/spawnvp/forkpty/popen2...
+_PROCESS_LEAVES = {"create_subprocess_exec", "create_subprocess_shell",
+                   "subprocess_exec", "subprocess_shell",
+                   "ProcessPoolExecutor", "forkpty", "posix_spawn",
+                   "posix_spawnp", "startfile"} | {
+    f"{family}{suffix}" for family in ("exec", "spawn")
+    for suffix in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")}
+_LOOKUP_LEAVES = _PROCESS_LEAVES | _BANNED_CALLS | {
+    "system", "popen", "fork", "spawn", "import_module", "exec_module",
+    "load_module", "__import__"}
+_PROSE_LEAVES = {"testing", "replay", "simulation"}
+_OLD_LEAVES = {name.rsplit(".", 1)[-1] for name in _BANNED_PREFIXES} | _PROSE_LEAVES
 
 
 class CleanChainError(RuntimeError):
@@ -107,7 +127,34 @@ def _dotted(node) -> str:
 
 
 def _dangerous(resolved: str) -> bool:
-    return resolved in _DANGEROUS or resolved.startswith(("os.exec", "os.spawn"))
+    return resolved in _DANGEROUS \
+        or any(resolved == m or resolved.startswith(m + ".")
+               for m in _PROCESS_MODULES) \
+        or resolved.startswith(_PROCESS_FAMILIES)
+
+
+def _lookups(node) -> list:
+    """(receiver dotted or None, literal name) looked up by string (R4):
+    ``getattr(os, 'system')``, ``__getattribute__``, ``attrgetter`` and
+    ``__dict__[...]`` are the attribute spelled as a literal; a computed
+    name stays the stated static limit."""
+    def literal(expr):
+        return expr.value if isinstance(expr, ast.Constant) \
+            and isinstance(expr.value, str) else None
+
+    if isinstance(node, ast.Call):
+        leaf = _dotted(node.func).rsplit(".", 1)[-1]
+        if leaf == "getattr" and len(node.args) >= 2:
+            return [(_dotted(node.args[0]), literal(node.args[1]))]
+        if leaf == "__getattribute__" and node.args \
+                and isinstance(node.func, ast.Attribute):
+            return [(_dotted(node.func.value), literal(node.args[0]))]
+        if leaf == "attrgetter" and node.args:
+            return [(None, literal(node.args[0]))]
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) \
+            and node.value.attr == "__dict__":
+        return [(_dotted(node.value.value), literal(node.slice))]
+    return []
 
 
 def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
@@ -126,7 +173,8 @@ def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
     is_gate = Path(filename).resolve() == Path(__file__).resolve() \
         or filename == "scripts/batch0_clean_chain.py"
     registry = ("NEW_CHAIN", "MECHANISM_PROBE_ISOLATED", "FROZEN_OLD",
-                "_BANNED_PREFIXES", "_BANNED_MODULES", "_OLD_LEAVES")
+                "_BANNED_PREFIXES", "_BANNED_MODULES", "_OLD_LEAVES",
+                "_PROSE_LEAVES")
     exempt = {id(n) for node in ast.walk(tree) if is_gate
               and isinstance(node, ast.Assign) and any(
                   isinstance(x, ast.Name) and x.id in registry
@@ -149,6 +197,41 @@ def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
             for a in node.names:
                 if a.name != "*":
                     bindings[a.asname or a.name] = f"{node.module}.{a.name}"
+
+    def _resolve0(dotted: str) -> str:
+        head, _, rest = dotted.partition(".")
+        origin = bindings.get(head)
+        return f"{origin}.{rest}" if origin and rest else origin or dotted
+
+    pairs = []
+    for node in ast.walk(tree):          # R4: ``o = os`` is os
+        if isinstance(node, ast.Assign):
+            pairs.extend((t, node.value) for t in node.targets)
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) \
+                and node.value is not None:
+            pairs.append((node.target, node.value))
+
+    def flatten(target, value):
+        if isinstance(target, (ast.Tuple, ast.List)) \
+                and isinstance(value, (ast.Tuple, ast.List)) \
+                and len(target.elts) == len(value.elts):
+            for t, v in zip(target.elts, value.elts):
+                yield from flatten(t, v)
+        elif isinstance(target, ast.Name):
+            yield target.id, value
+
+    for _ in range(len(pairs) + 1):
+        changed = False
+        for target, value in pairs:
+            for name, expr in flatten(target, value):
+                dotted = _dotted(expr) if isinstance(
+                    expr, (ast.Name, ast.Attribute)) else ""
+                if dotted and dotted.split(".")[0] in bindings \
+                        and bindings.get(name) != _resolve0(dotted):
+                    bindings[name] = _resolve0(dotted)
+                    changed = True
+        if not changed:
+            break
 
     def resolve(dotted: str) -> str:
         head, _, rest = dotted.partition(".")
@@ -183,9 +266,22 @@ def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
             elif _dangerous(name):
                 problems.append(f"{filename}:{node.lineno}: process spawning "
                                 f"{name} imported into the new chain")
-        if isinstance(node, ast.Attribute) and _dangerous(resolve(_dotted(node))):
-            problems.append(f"{filename}:{node.lineno}: process spawning "
-                            f"{resolve(_dotted(node))} in the new chain")
+        if isinstance(node, ast.Attribute) and (
+                _dangerous(resolve(_dotted(node)))
+                or node.attr in _PROCESS_LEAVES
+                or (not is_gate and node.attr in _OLD_LEAVES
+                    and node.attr not in _PROSE_LEAVES)):
+            problems.append(f"{filename}:{node.lineno}: process spawning or "
+                            f"old-stack reference {resolve(_dotted(node))} "
+                            "in the new chain")
+        for receiver, name in _lookups(node):
+            if not name:
+                continue
+            chain = f"{resolve(receiver)}.{name}" if receiver else ""
+            if name in _LOOKUP_LEAVES or _dangerous(chain) or _banned(chain) \
+                    or _literal_is_old(name):
+                problems.append(f"{filename}:{getattr(node, 'lineno', 0)}: "
+                                f"literal lookup of banned attribute {name!r}")
         if isinstance(node, ast.Call):
             dotted = _dotted(node.func)
             resolved = resolve(dotted)
@@ -288,8 +384,12 @@ def _anchor_path(path: Path) -> Path:
 def verify_ledger_rows(rows: list, *, anchor: dict) -> list:
     """Full chain + anchor (R2): edited history, removed middle/tail red."""
     problems, previous = [], None
-    if not isinstance(anchor, dict) or set(anchor) != {"rows", "head_record_sha256"}:
-        return ["anchor must be {rows, head_record_sha256}"]
+    if not isinstance(anchor, dict) or set(anchor) != {"rows", "head_record_sha256"} \
+            or type(anchor["rows"]) is not int or anchor["rows"] < 0 \
+            or not (anchor["head_record_sha256"] is None or (
+                isinstance(anchor["head_record_sha256"], str)
+                and re.fullmatch(r"[0-9a-f]{64}", anchor["head_record_sha256"]))):
+        return ["anchor must be {rows: int >= 0, head_record_sha256: sha256 or None}"]
     if anchor["rows"] != len(rows):
         problems.append(f"row count {len(rows)} != anchored {anchor['rows']}")
     head = rows[-1].get("record_sha256") if rows and isinstance(rows[-1], dict) else None
@@ -299,6 +399,12 @@ def verify_ledger_rows(rows: list, *, anchor: dict) -> list:
         if not isinstance(row, dict) or not {"previous_record_sha256",
                                               "record_sha256"} <= set(row):
             problems.append(f"row {index}: chain keys missing"); continue
+        if index and isinstance(rows[0], dict) and set(row) != set(rows[0]):
+            # R4: one book, one row shape.  The driver judges no meaning,
+            # but a trial row in a run file (or any second shape) is a
+            # mixed book by key set alone; the core names the books.
+            problems.append(f"row {index}: key set differs from row 0 "
+                            "(mixed ledger book)")
         if row["previous_record_sha256"] != previous:
             problems.append(f"row {index}: previous_record_sha256 mismatch")
         body = {k: v for k, v in row.items() if k != "record_sha256"}
@@ -343,6 +449,10 @@ def append_ledger_row(path, row: dict) -> dict:
         existing, anchor=anchor or {"rows": 0, "head_record_sha256": None})
     if problems:
         raise CleanChainError(f"refusing to append to a broken ledger: {problems}")
+    if existing and set(row) != set(existing[0]):
+        raise CleanChainError("row key set differs from this ledger's rows "
+                              "(mixed ledger book; run and trial books are "
+                              "separate files)")
     tail = existing[-1]["record_sha256"] if existing else None
     if row["previous_record_sha256"] != tail:
         raise CleanChainError("ledger row does not chain onto this file's tail "
