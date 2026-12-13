@@ -296,5 +296,33 @@ class PassthroughAndLedgerTests(unittest.TestCase):
                 source, filename="scripts/newchain.py"), [], source)
 
 
+    def test_bt0_01_r7_scopes_stars_and_lookup_chains_are_red(self):
+        for source in (
+                "import os\nmatch (os,1,2):\n case (o,*r):\n  o.system(cmd)\n",
+                "import os\nmatch (1,2,os):\n case (*r,o):\n  o.system(cmd)\n",
+                "import os\nclass C:\n o,x=os,1\nC.o.system(cmd)\n",
+                "import os\nclass C:\n if flag:\n  o=os\nC.o.system(cmd)\n",
+                "import os\nclass C:\n for o in (os,):\n  pass\nC.o.system(cmd)\n",
+                "import os\nclass C:\n (o:=os)\nC.o.system(cmd)\n",
+                "import os\nclass C:\n match os:\n  case o:\n   pass\nC.o.system(cmd)\n",
+                "class C:\n import os\nC.os.system(cmd)\n",
+                "import os\nclass C:\n class D:\n  o,x=os,1\nC.D.o.system(cmd)\n",
+                "from operator import getitem\nimport os\n"
+                "getitem(os.__dict__,'system')(cmd)\n",
+                "import operator, os\noperator.call(os.__dict__.get,'system')(cmd)\n",
+                "import os\ns=setattr\ns(c,'o',os)\nc.o.system(cmd)\n",
+                "import os\nmatch os:\n case object(system=s):\n  s(cmd)\n",
+        ):
+            self.assertTrue(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), source)
+        for source in (
+                "import os\nclass C:\n ys=[o for o in (os,)]\nx=C.o.system\n",
+                "import os\nclass C:\n global o\n o=os\nx=C.o.system\n",
+                "from operator import getitem\nx=getitem(record.__dict__,'window')\n",
+                "class C:\n a,b=1,2\nx=C.a\n"):
+            self.assertEqual(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), [], source)
+
+
 if __name__ == "__main__":
     unittest.main()

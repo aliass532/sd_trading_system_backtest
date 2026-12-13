@@ -127,40 +127,67 @@ def _dangerous(resolved: str) -> bool:
         or resolved.startswith(_PROCESS_FAMILIES)
 
 
-# R5/R6: one typed-value resolver, not a list of spellings a probe used.
+# R5/R6/R7: one typed-value resolver, not a list of spellings a probe used.
 # R5 resolved an inline lookup but a binding saved only a module chain, so
 # storing the intermediate (``d = os.__dict__``, ``g = os.__dict__.get``,
 # ``f = attrgetter('stats')``, ``e = eval``) walked through both gates.
 # A value therefore carries its KIND, and the kind propagates through
-# every ordinary binding form to a fixpoint.  The matrix this covers:
+# every ordinary binding form to a fixpoint.  R6 still enumerated binding
+# forms per scope (a class body knew only a direct single-name assignment,
+# a ``match`` sequence knew no star), left ``operator.getitem`` out of the
+# lookup kind, and judged a lookup chain by less than the dotted chain.
+# R7 therefore has ONE scope-aware binding collector (module, function
+# and class bodies collect the same forms; a class body also mirrors each
+# bare name it binds into the attribute namespace, except names declared
+# ``global``/``nonlocal`` there, and nested function/lambda/comprehension
+# scopes are not class attributes -- their defaults, decorators, bases
+# and annotations still belong to the containing scope), ONE sequence
+# aligner for tuple unpacking and ``match`` sequences (star included;
+# the star/rest capture itself is a container), and one lookup kind.
+# The matrix this covers:
 #
 # * kinds: chain (module/object/dangerous leaf), namespace mapping
 #   (whose ``__dict__``/``vars()``/``globals()``/``locals()``/
 #   ``sys.modules``/``__builtins__`` it is, copies included), bound
 #   mapping method, bound ``__getattribute__``, unbound lookup function
-#   (``getattr``/``vars``/``object.__getattribute__``/``dict.get``...),
-#   getter factory, stored getter object (``attrgetter``/``itemgetter``/
-#   ``methodcaller`` with its literal names), banned-builtin seed
-#   (``eval``/``exec``/``compile``/``__import__``);
-# * binding forms: assignment (chained/tuple/annotated/augmented),
-#   walrus, parameter defaults, conditional/boolean branches, rebinding
-#   (every origin kept), ``match`` capture (as/or/sequence/mapping),
-#   class attribute, instance attribute (``self.x``/``c.x``/``setattr``
-#   literal/namespace subscript -- judged conservatively by attribute
-#   name, so an unrelated receiver with the same attribute may be red;
-#   the new chain has no such collision), a literal-sequence loop;
+#   (``getattr``/``vars``/``object.__getattribute__``/``dict.get`` and
+#   its mapping-type twins/``operator.getitem``/``operator.call``,
+#   ``__call__`` of any of these), getter factory, stored getter object
+#   (``attrgetter``/``itemgetter``/``methodcaller`` with its literal
+#   names), banned-builtin seed (``eval``/``exec``/``compile``/
+#   ``__import__``), namespace writer (``setattr``/``setitem``/bound
+#   ``update``, stored or inline);
+# * binding forms, in every scope above: assignment (chained/tuple with
+#   star/annotated/augmented), walrus, parameter defaults, conditional/
+#   boolean branches, rebinding and ``del`` (every origin kept,
+#   conservatively), ``match`` capture (as/or/sequence with star/
+#   mapping/class keyword), imports, class attribute, instance attribute
+#   (``self.x``/``c.x``/``setattr`` literal/namespace subscript and
+#   namespace ``update``/``setdefault``/``setitem`` writes -- judged
+#   conservatively by attribute name, so an unrelated receiver with the
+#   same attribute may be red; the new chain has no such collision), a
+#   literal-sequence/set/dict-key loop or comprehension (``enumerate``/
+#   ``zip`` of literals included), ``with nullcontext``/``closing``;
 # * uses: attribute, subscript, mapping/lookup call, stored getter
-#   applied (its receiver judged), banned builtin called.
+#   applied (its receiver judged), banned builtin called.  A lookup
+#   chain is judged by the same criterion as the dotted chain in each
+#   gate, and a call by its resolved chain, not only its spelling.
 #
-# A computed, concatenated or decoded name, a container element, and a
-# caller-handed callable return nothing and stay the stated static
+# A computed, concatenated or decoded name, a container element (star/
+# rest captures, mapping values, an ordinary dict's entries), a call
+# result that is not a literal lookup (``copy.copy``, a wrapper or
+# ``functools.partial``, an exception or ordinary ``with`` value, a
+# positional class pattern whose ``__match_args__`` is not in this file),
+# and a caller-handed callable return nothing and stay the stated static
 # limit; an ordinary mapping (``d.get('window')``), ``record.system``
 # and ``scipy.__version__`` stay legal.  ``posix`` and ``nt`` are ``os``
 # under its platform names and canonicalise before any judgement.  This
 # block is identical in the core and backtest gates, and BT0-06 reuses
 # the core copy: one semantics, never three.
 _OS_ALIASES = {"posix": "os", "nt": "os"}
-_MAP_METHODS = ("get", "pop", "setdefault", "__getitem__", "copy")
+_MAP_METHODS = ("get", "pop", "setdefault", "__getitem__", "copy",
+                "update", "__setitem__")
+_MAP_TYPES = ("dict", "MappingProxyType", "Mapping", "MutableMapping")
 _FACTORIES = ("attrgetter", "itemgetter", "methodcaller")
 _BANNED_BUILTINS = ("eval", "exec", "compile", "__import__")
 _LOOKUP_BUILTINS = ("getattr", "vars", "globals", "locals")
@@ -184,9 +211,11 @@ def _leaf(node) -> str:
 
 
 def _classify(chain: str) -> tuple:
-    """The typed value one resolved dotted chain denotes (R6)."""
+    """The typed value one resolved dotted chain denotes (R6/R7)."""
     c = _canonical(chain)
     receiver, _, leaf = c.rpartition(".")
+    if leaf == "__call__" and receiver:
+        return _classify(receiver)      # g.__call__(...) is g(...)
     if c in ("sys.modules", "__builtins__"):
         return ("mapping", "", c)
     if leaf == "__dict__" and receiver:
@@ -195,14 +224,23 @@ def _classify(chain: str) -> tuple:
         space = _classify(receiver)
         if space[0] == "mapping":
             return ("mapmethod", leaf, space[1], c)
-        if receiver == "dict":
-            return ("lookup", c, c)          # dict.get unbound
+        if receiver.rsplit(".", 1)[-1] in _MAP_TYPES:
+            return ("lookup", f"dict.{leaf}", c)   # unbound, any twin
     if leaf in ("__getattribute__", "__getattr__") and receiver:
-        if receiver in ("object", "type") or receiver.endswith(".__class__"):
+        if receiver.rsplit(".", 1)[-1] in ("object", "type", "ModuleType") \
+                or receiver.endswith(".__class__"):
             return ("lookup", f"object.{leaf}", c)
         return ("attrmethod", receiver, c)
     if leaf in _FACTORIES:
         return ("factory", leaf, c)
+    if leaf == "getitem" or c == "operator.call":
+        return ("lookup", f"operator.{leaf}", c)
+    if leaf == "setitem" or (leaf == "setattr"
+                             and receiver in ("", "builtins")):
+        return ("writer", leaf, c)
+    if leaf == "__setattr__" and receiver:
+        return ("writer", "setattr" if receiver.rsplit(".", 1)[-1] == "object"
+                else "bound_setattr", c)
     if leaf in _LOOKUP_BUILTINS and receiver in ("", "builtins"):
         return ("lookup", leaf, c)
     if leaf in _BANNED_BUILTINS and receiver in ("", "builtins"):
@@ -247,10 +285,22 @@ def _values(node, bindings) -> list:
     return list(dict.fromkeys(found))
 
 
+def _effective_call(node, bindings):
+    """``operator.call(f, ...)`` is ``f(...)``, however f was bound."""
+    while isinstance(node, ast.Call) and node.args and any(
+            v[0] == "lookup" and v[1] == "operator.call"
+            for v in _values(node.func, bindings)):
+        node = ast.Call(func=node.args[0], args=node.args[1:],
+                        keywords=node.keywords)
+    return node
+
+
 def _call_values(node, bindings) -> list:
     found = []
     if isinstance(node, ast.Call):
+        node = _effective_call(node, bindings)
         for value in _values(node.func, bindings):
+            leaf = value[-1].rsplit(".", 1)[-1]
             if value[0] == "lookup" and value[1] in ("vars", "globals",
                                                       "locals"):
                 if value[1] == "vars" and node.args:
@@ -268,14 +318,25 @@ def _call_values(node, bindings) -> list:
                 found.append(("mapping", value[2],
                               f"{value[2]}.__dict__" if value[2]
                               else "__builtins__"))
-            elif value[-1].rsplit(".", 1)[-1] in ("dict", "MappingProxyType") \
+            elif value[0] == "lookup" and value[1] == "dict.copy" \
                     and node.args:
                 found.extend(v for v in _values(node.args[0], bindings)
-                             if v[0] == "mapping")   # dict(vars(os)) copy
+                             if v[0] == "mapping")
+            elif leaf in ("dict", "MappingProxyType", "ChainMap",
+                          "OrderedDict", "defaultdict"):
+                # dict(vars(os)), ChainMap(os.__dict__), dict(**d) copies
+                exprs = (node.args[1:] if leaf == "defaultdict"
+                         else node.args) + [kw.value for kw in node.keywords
+                                            if kw.arg is None]
+                found.extend(v for e in exprs
+                             for v in _values(e, bindings)
+                             if v[0] == "mapping")
     for receiver, name in _lookups(node, bindings):
         if name and receiver is not None:
             found.append(_classify(f"{receiver}.{name}" if receiver else name))
             found.extend(bindings.get(f".{name.rsplit('.', 1)[-1]}", ()))
+            if not receiver:      # globals()/locals(): the bare name too
+                found.extend(bindings.get(name, ()))
     return found
 
 
@@ -305,13 +366,14 @@ def _dotted(node) -> str:
 def _lookups(node, bindings=None) -> list:
     """(receiver chain, '' for a namespace, or None if unseen, literal
     name) pairs a node looks up by string -- judged on the typed value
-    of the callee, however it was bound (R6)."""
+    of the callee, however it was bound (R6/R7)."""
     bindings = bindings or {}
     if isinstance(node, ast.Subscript):
         return [(v[1], _literal(node.slice))
                 for v in _values(node.value, bindings) if v[0] == "mapping"]
     if not isinstance(node, ast.Call):
         return []
+    node = _effective_call(node, bindings)
     args, found = node.args, []
 
     def chains(expr):
@@ -334,20 +396,24 @@ def _lookups(node, bindings=None) -> list:
                 else chains(args[0])
             found.extend((r, n) for r in receivers or [None]
                          for n in value[2])
-        elif kind == "mapmethod" and value[1] != "copy" and args:
+        elif kind == "mapmethod" and value[1] in ("get", "pop",
+                                                  "setdefault",
+                                                  "__getitem__") and args:
             found.append((value[2], _literal(args[0])))
         elif kind == "attrmethod" and args:
             found.append((value[1], _literal(args[0])))
-        elif kind == "lookup" and value[1] == "getattr" and len(args) >= 2:
-            found.extend((r, _literal(args[1])) for r in chains(args[0]))
-        elif kind == "lookup" and value[1].startswith("object.") \
+        elif kind == "lookup" and (value[1] == "getattr"
+                                    or value[1].startswith("object.")) \
                 and len(args) >= 2:
             found.extend((r, _literal(args[1])) for r in chains(args[0]))
-        elif kind == "lookup" and value[1].startswith("dict.") \
+        elif kind == "lookup" and (value[1].startswith("dict.")
+                                    or value[1] == "operator.getitem") \
+                and value[1] not in ("dict.copy", "dict.update",
+                                     "dict.__setitem__") \
                 and len(args) >= 2:
-            found.extend((r, _literal(args[1])) for r in mappings(args[0]))
+            found.extend((r, _literal(args[1]))
+                         for r in mappings(args[0]) or [None])
     return list(dict.fromkeys(found))
-
 
 
 def _lookup_chains(bindings: dict, receiver, name: str) -> list:
@@ -358,9 +424,65 @@ def _lookup_chains(bindings: dict, receiver, name: str) -> list:
     return [_canonical(f"{receiver}.{name}")]   # receiver already resolved
 
 
+def _ordered_elts(expr):
+    """Elements of a literal ordered sequence, or None if not one."""
+    if isinstance(expr, (ast.Tuple, ast.List)) \
+            and not any(isinstance(e, ast.Starred) for e in expr.elts):
+        return list(expr.elts)
+    if isinstance(expr, ast.Dict) and all(k is not None for k in expr.keys):
+        return list(expr.keys)                # iterating a dict: its keys
+    if isinstance(expr, ast.Call) and _leaf(expr.func) in ("tuple", "list") \
+            and expr.args:
+        return _ordered_elts(expr.args[0])
+    return None
+
+
+def _iter_elts(expr) -> list:
+    """Every element a literal iterable can yield (R7)."""
+    ordered = _ordered_elts(expr)
+    if ordered is not None:
+        return ordered
+    if isinstance(expr, ast.Set):
+        return list(expr.elts)
+    if isinstance(expr, ast.IfExp):
+        return _iter_elts(expr.body) + _iter_elts(expr.orelse)
+    if isinstance(expr, ast.BoolOp):
+        return [e for v in expr.values for e in _iter_elts(v)]
+    if isinstance(expr, ast.Call) and expr.args:
+        leaf = _leaf(expr.func)
+        if leaf in ("iter", "reversed", "set", "frozenset"):
+            return _iter_elts(expr.args[0])
+        if leaf == "enumerate":
+            return [ast.Tuple(elts=[ast.Constant(0), e], ctx=ast.Load())
+                    for e in _iter_elts(expr.args[0])]
+        if leaf == "zip":
+            seqs = [_iter_elts(a) for a in expr.args]
+            return [ast.Tuple(elts=list(row), ctx=ast.Load())
+                    for row in zip(*seqs)] if all(seqs) else []
+    return []
+
+
+def _align(targets, elts, starred, exact: bool) -> list:
+    """One sequence aligner: unpacking and ``match``, star included.
+
+    The star capture is a container and binds nothing; the plain targets
+    before and after it take the head and tail of a literal subject.
+    """
+    stars = [i for i, t in enumerate(targets) if starred(t)]
+    if not stars:
+        return list(zip(targets, elts)) \
+            if not exact or len(targets) == len(elts) else []
+    if len(stars) > 1 or len(elts) < len(targets) - 1:
+        return []
+    head, tail = stars[0], len(targets) - stars[0] - 1
+    return list(zip(targets[:head], elts[:head])) + \
+        list(zip(targets[head + 1:], elts[len(elts) - tail:] if tail else []))
+
+
 def _match_pairs(pattern, subject) -> list:
-    """``match`` captures: as/or, and sequence/mapping of a literal
-    subject (a computed subject's elements stay the container limit)."""
+    """``match`` captures: as/or, sequence (star included) and mapping
+    of a literal subject, and a class pattern's keyword attributes (a
+    computed subject's elements stay the container limit)."""
     if isinstance(pattern, ast.MatchAs):
         pairs = [(pattern.name, subject)] if pattern.name else []
         return pairs + (_match_pairs(pattern.pattern, subject)
@@ -368,11 +490,13 @@ def _match_pairs(pattern, subject) -> list:
     if isinstance(pattern, ast.MatchOr):
         return [p for one in pattern.patterns
                 for p in _match_pairs(one, subject)]
-    if isinstance(pattern, ast.MatchSequence) \
-            and isinstance(subject, (ast.Tuple, ast.List)) \
-            and len(pattern.patterns) == len(subject.elts):
-        return [p for one, elt in zip(pattern.patterns, subject.elts)
-                for p in _match_pairs(one, elt)]
+    if isinstance(pattern, ast.MatchSequence):
+        elts = _ordered_elts(subject) \
+            if isinstance(subject, (ast.Tuple, ast.List)) else None
+        return [p for one, elt in _align(
+            pattern.patterns, elts or [],
+            lambda t: isinstance(t, ast.MatchStar), exact=True)
+            for p in _match_pairs(one, elt)] if elts is not None else []
     if isinstance(pattern, ast.MatchMapping) \
             and isinstance(subject, ast.Dict):
         entries = {_literal(k): v for k, v in
@@ -380,69 +504,289 @@ def _match_pairs(pattern, subject) -> list:
         return [p for key, one in zip(pattern.keys, pattern.patterns)
                 if _literal(key) in entries
                 for p in _match_pairs(one, entries[_literal(key)])]
+    if isinstance(pattern, ast.MatchClass):
+        return [p for attr, one in zip(pattern.kwd_attrs,
+                                       pattern.kwd_patterns)
+                for p in _match_pairs(one, ast.Attribute(
+                    value=subject, attr=attr, ctx=ast.Load()))]
     return []
 
 
-def _alias_pairs(tree) -> list:
-    """(target, value) for every ordinary binding form in the matrix."""
-    pairs = []
+def _pattern_attributes(tree) -> list:
+    """(match node, synthetic attribute) for class-pattern keywords:
+    ``case object(stats=s)`` reads ``subject.stats``, an attribute no
+    tree walk sees, so each gate judges it by its attribute criterion."""
+    found = []
     for node in ast.walk(tree):
+        if isinstance(node, ast.Match):
+            for case in node.cases:
+                found.extend((node, value) for _t, value in
+                             _match_pairs(case.pattern, node.subject)
+                             if isinstance(value, ast.Attribute)
+                             and not hasattr(value, "lineno"))
+    return found
+
+
+def _write_pairs(node) -> list:
+    """Namespace writes spelled as calls, as the subscript/attribute
+    binding they are: ``setattr``, ``__setattr__``, ``setitem`` and a
+    namespace ``update``/``setdefault`` (the subscript target is dropped
+    later unless its receiver is a namespace mapping)."""
+    leaf, args = _leaf(node.func), node.args
+    receiver = node.func.value if isinstance(node.func, ast.Attribute) \
+        else None
+
+    def subscript(space, name):
+        return ast.Subscript(value=space, slice=ast.Constant(name),
+                             ctx=ast.Store())
+
+    if leaf in ("setattr", "__setattr__"):
+        if len(args) >= 3 and _literal(args[1]):
+            return [(f".{_literal(args[1])}", args[2])]
+        if leaf == "__setattr__" and len(args) == 2 and _literal(args[0]):
+            return [(f".{_literal(args[0])}", args[1])]
+    if leaf in ("setitem", "__setitem__"):
+        if len(args) >= 3 and _literal(args[1]):
+            return [(subscript(args[0], _literal(args[1])), args[2])]
+        if receiver is not None and len(args) == 2 and _literal(args[0]):
+            return [(subscript(receiver, _literal(args[0])), args[1])]
+    if leaf == "setdefault":
+        if receiver is not None and len(args) >= 2 and _literal(args[0]) \
+                and _leaf(receiver) not in _MAP_TYPES:
+            return [(subscript(receiver, _literal(args[0])), args[1])]
+        if len(args) >= 3 and _literal(args[1]):
+            return [(subscript(args[0], _literal(args[1])), args[2])]
+    if leaf == "update" and receiver is not None:
+        return [(subscript(receiver, name), expr)
+                for name, expr in _update_entries(args, node.keywords)]
+    return []
+
+
+def _update_entries(args, keywords) -> list:
+    entries = [(kw.arg, kw.value) for kw in keywords if kw.arg]
+    for arg in args[:1]:
+        if isinstance(arg, ast.Dict):
+            entries.extend((_literal(k), v) for k, v in
+                           zip(arg.keys, arg.values)
+                           if k is not None and _literal(k))
+        else:
+            entries.extend((_literal(e.elts[0]), e.elts[1])
+                           for e in _iter_elts(arg)
+                           if isinstance(e, (ast.Tuple, ast.List))
+                           and len(e.elts) == 2 and _literal(e.elts[0]))
+    return entries
+
+
+def _call_writes(node, bindings) -> list:
+    """Writes one call makes, by the typed value of the callee (R7):
+    a stored ``setattr``/``setitem``/bound namespace ``update`` writes
+    like the inline spelling, which ``_write_pairs`` also covers."""
+    node = _effective_call(node, bindings)
+    args, found = node.args, list(_write_pairs(node))
+    for value in _values(node.func, bindings):
+        if value[0] == "writer" and value[1] == "setattr" \
+                and len(args) >= 3 and _literal(args[1]):
+            found.append((f".{_literal(args[1])}", args[2]))
+        elif value[0] == "writer" and value[1] == "bound_setattr" \
+                and len(args) == 2 and _literal(args[0]):
+            found.append((f".{_literal(args[0])}", args[1]))
+        elif value[0] == "writer" and value[1] == "setitem" \
+                and len(args) >= 3 and _literal(args[1]):
+            found.append((ast.Subscript(value=args[0],
+                                        slice=ast.Constant(_literal(args[1])),
+                                        ctx=ast.Store()), args[2]))
+        elif value[0] == "mapmethod" and value[1] in ("update", "setdefault",
+                                                       "__setitem__"):
+            entries = _update_entries(args, node.keywords) \
+                if value[1] == "update" else \
+                [(_literal(args[0]), args[1])] if len(args) >= 2 \
+                and _literal(args[0]) else []
+            found.extend(((f".{name}" if value[2] else name), expr)
+                         for name, expr in entries)
+        elif value[0] == "lookup" and value[1] in ("dict.update",
+                                                    "dict.setdefault",
+                                                    "dict.__setitem__") and args:
+            entries = _update_entries(args[1:], node.keywords) \
+                if value[1] == "dict.update" else \
+                [(_literal(args[1]), args[2])] if len(args) >= 3 \
+                and _literal(args[1]) else []
+            found.extend((ast.Subscript(value=args[0],
+                                        slice=ast.Constant(name),
+                                        ctx=ast.Store()), expr)
+                         for name, expr in entries)
+    return found
+
+
+def _collect(tree):
+    """(binding pairs, import nodes), scope-aware (R7).
+
+    A pair is ``(target, value, mirror)``; ``mirror`` is None outside a
+    class body and the class body's ``global``/``nonlocal`` names inside
+    one, meaning every other bare name bound there is also a class
+    attribute.  Module, function and class bodies collect the same
+    forms; a nested function, lambda or comprehension is its own scope,
+    while defaults, decorators, bases and annotations are evaluated in
+    the containing one.
+    """
+    pairs, imports = [], []
+
+    def declared(body):
+        names, stack = set(), list(body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                names.update(node.names)
+            elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                       ast.ClassDef, ast.Lambda)):
+                stack.extend(ast.iter_child_nodes(node))
+        return frozenset(names)
+
+    def parameters(args, mirror):
+        positional = args.posonlyargs + args.args
+        pairs.extend((a.arg, d, None) for a, d in zip(
+            positional[len(positional) - len(args.defaults):],
+            args.defaults))
+        pairs.extend((a.arg, d, None) for a, d in
+                     zip(args.kwonlyargs, args.kw_defaults) if d)
+        every = positional + args.kwonlyargs + \
+            [a for a in (args.vararg, args.kwarg) if a]
+        for expr in [a.annotation for a in every if a.annotation] + \
+                list(args.defaults) + [d for d in args.kw_defaults if d]:
+            visit(expr, mirror)       # a walrus here is the outer scope's
+
+    def visit(node, mirror):
+        if isinstance(node, ast.ClassDef):
+            for expr in list(node.decorator_list) + list(node.bases) + \
+                    [kw.value for kw in node.keywords] + \
+                    list(getattr(node, "type_params", ())):
+                visit(expr, mirror)
+            for stmt in node.body:
+                visit(stmt, declared(node.body))
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for expr in list(node.decorator_list) + \
+                    list(getattr(node, "type_params", ())):
+                visit(expr, mirror)
+            parameters(node.args, mirror)
+            if node.returns:
+                visit(node.returns, mirror)
+            for stmt in node.body:
+                visit(stmt, None)
+            return
+        if isinstance(node, ast.Lambda):
+            parameters(node.args, mirror)
+            visit(node.body, None)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp,
+                             ast.GeneratorExp)):
+            for index, gen in enumerate(node.generators):
+                visit(gen.iter, mirror if index == 0 else None)
+                pairs.extend((gen.target, elt, None)
+                             for elt in _iter_elts(gen.iter))
+                for cond in gen.ifs:
+                    visit(cond, None)
+            for expr in (getattr(node, "elt", None), getattr(node, "key", None),
+                         getattr(node, "value", None)):
+                if expr is not None:
+                    visit(expr, None)
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.append((node, mirror))
+            return
         if isinstance(node, ast.Assign):
-            pairs.extend((t, node.value) for t in node.targets)
+            pairs.extend((t, node.value, mirror) for t in node.targets)
         elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) \
                 and node.value is not None:
-            pairs.append((node.target, node.value))
-        elif isinstance(node, ast.ClassDef):
-            for stmt in node.body:            # class attribute, by name
-                if isinstance(stmt, ast.Assign):
-                    pairs.extend((f".{t.id}", stmt.value)
-                                 for t in stmt.targets
-                                 if isinstance(t, ast.Name))
-                elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None \
-                        and isinstance(stmt.target, ast.Name):
-                    pairs.append((f".{stmt.target.id}", stmt.value))
+            pairs.append((node.target, node.value, mirror))
         elif isinstance(node, ast.Match):
             for case in node.cases:
-                pairs.extend(_match_pairs(case.pattern, node.subject))
-        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) \
-                and isinstance(node.iter, (ast.Tuple, ast.List)):
-            pairs.extend((node.target, elt) for elt in node.iter.elts)
-        elif isinstance(node, ast.Call) \
-                and _leaf(node.func) in ("setattr", "__setattr__") \
-                and len(node.args) >= 3 and _literal(node.args[1]):
-            pairs.append((f".{_literal(node.args[1])}", node.args[2]))
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
-                               ast.Lambda)):
-            args = node.args
-            positional = args.posonlyargs + args.args
-            pairs.extend((a.arg, d) for a, d in zip(
-                positional[len(positional) - len(args.defaults):],
-                args.defaults))
-            pairs.extend((a.arg, d) for a, d in
-                         zip(args.kwonlyargs, args.kw_defaults) if d)
-    return pairs
+                pairs.extend((t, v, mirror)
+                             for t, v in _match_pairs(case.pattern,
+                                                      node.subject))
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            pairs.extend((node.target, elt, mirror)
+                         for elt in _iter_elts(node.iter))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            pairs.extend((item.optional_vars, item.context_expr.args[0],
+                          mirror) for item in node.items
+                         if item.optional_vars is not None
+                         and isinstance(item.context_expr, ast.Call)
+                         and _leaf(item.context_expr.func)
+                         in ("nullcontext", "closing")
+                         and item.context_expr.args)
+        elif type(node).__name__ == "TypeAlias":
+            pairs.append((ast.Attribute(value=node.name, attr="__value__",
+                                        ctx=ast.Store()), node.value, None))
+        elif isinstance(node, ast.Call):
+            pairs.append((node, node, None))   # writes, resolved typed
+        for child in ast.iter_child_nodes(node):
+            visit(child, mirror)
+
+    visit(tree, None)
+    # Only a call that can be a writer enters the fixpoint: a syntactic
+    # write, a bound name/attribute (a stored writer), or operator.call.
+    bound = set()
+    for target, _v, mirror in pairs:
+        for node in ast.walk(target) if isinstance(target, ast.AST) \
+                and not isinstance(target, ast.Call) else ():
+            if isinstance(node, ast.Name):
+                bound.add(node.id)
+                if mirror is not None:
+                    bound.add(f".{node.id}")
+            elif isinstance(node, ast.Attribute):
+                bound.add(f".{node.attr}")
+        if isinstance(target, str):
+            bound.add(target)
+            if mirror is not None:
+                bound.add(f".{target}")
+    for node, _mirror in imports:
+        bound.update(a.asname or a.name.split(".")[0] for a in node.names)
+
+    def candidate(node):
+        if _write_pairs(node) or _leaf(node.func) in ("call", "setattr"):
+            return True
+        if isinstance(node.func, ast.Name):
+            return node.func.id in bound
+        if isinstance(node.func, ast.Attribute):
+            return f".{node.func.attr}" in bound
+        return True
+
+    return [pair for pair in pairs if not isinstance(pair[0], ast.Call)
+            or candidate(pair[0])], imports
+
+
+def _add(bindings: dict, name: str, values, mirror=None) -> bool:
+    names = [name] + ([f".{name}"] if mirror is not None
+                      and name not in mirror
+                      and not name.startswith(".") else [])
+    changed = False
+    for one in names:
+        merged = tuple(dict.fromkeys(bindings.get(one, ()) + tuple(values)))
+        if values and merged != bindings.get(one):
+            bindings[one] = merged
+            changed = True
+    return changed
 
 
 def _propagate_aliases(bindings: dict, pairs: list) -> dict:
     def flatten(target, value):
-        if isinstance(target, str):
+        if isinstance(target, ast.Call):
+            for t, v in _call_writes(target, bindings):
+                yield from flatten(t, v)
+        elif isinstance(target, str):
             yield target, value
         elif isinstance(target, (ast.Tuple, ast.List)) \
-                and isinstance(value, (ast.Tuple, ast.List)):
-            plain = [t for t in target.elts
-                     if not isinstance(t, ast.Starred)]
-            if len(plain) == len(target.elts) == len(value.elts):
-                for t, v in zip(target.elts, value.elts):
-                    yield from flatten(t, v)
-            elif plain and len(value.elts) >= len(plain):
-                head = target.elts.index(next(
-                    t for t in target.elts if isinstance(t, ast.Starred))) \
-                    if len(plain) < len(target.elts) else len(plain)
-                for t, v in list(zip(target.elts[:head], value.elts)) + \
-                        list(zip(target.elts[head + 1:],
-                                 value.elts[len(value.elts)
-                                            - (len(target.elts) - head - 1):])):
-                    yield from flatten(t, v)
+                and isinstance(value, ast.Set):
+            for t in target.elts:     # unordered: any target, any element
+                if not isinstance(t, ast.Starred):
+                    for elt in value.elts:
+                        yield from flatten(t, elt)
+        elif isinstance(target, (ast.Tuple, ast.List)) \
+                and _ordered_elts(value) is not None:
+            for t, v in _align(target.elts, _ordered_elts(value),
+                               lambda x: isinstance(x, ast.Starred),
+                               exact=False):
+                yield from flatten(t, v)
         elif isinstance(target, ast.Name):
             yield target.id, value
         elif isinstance(target, ast.Attribute):
@@ -457,17 +801,14 @@ def _propagate_aliases(bindings: dict, pairs: list) -> dict:
         bindings.setdefault(name, (_classify(name),))
     for _ in range(len(pairs) + 2):
         changed = False
-        for target, value in pairs:
+        for target, value, mirror in pairs:
             for name, expr in flatten(target, value):
-                origins = tuple(_values(expr, bindings))
-                merged = tuple(dict.fromkeys(
-                    bindings.get(name, ()) + origins))
-                if origins and merged != bindings.get(name):
-                    bindings[name] = merged
-                    changed = True
+                changed |= _add(bindings, name,
+                                tuple(_values(expr, bindings)), mirror)
         if not changed:
             break
     return bindings
+
 
 def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
     """Old-stack contact in one new-chain source text, naming the module.
@@ -500,22 +841,33 @@ def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
             exempt.add(id(node.body[0].value))
 
     bindings = {}
-    for node in ast.walk(tree):
+    pairs, imports = _collect(tree)   # R7, as the core: one collector
+    for node, mirror in imports:
         if isinstance(node, ast.Import):
             for a in node.names:
-                key = a.asname or a.name.split(".")[0]
-                bindings[key] = tuple(dict.fromkeys(bindings.get(key, ()) + (
-                    _classify(a.name if a.asname
-                              else a.name.split(".")[0]),)))
-        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                _add(bindings, a.asname or a.name.split(".")[0],
+                     (_classify(a.name if a.asname
+                                else a.name.split(".")[0]),), mirror)
+        elif not node.level and node.module:
             for a in node.names:
                 if a.name != "*":
-                    key = a.asname or a.name
-                    bindings[key] = tuple(dict.fromkeys(
-                        bindings.get(key, ())
-                        + (_classify(f"{node.module}.{a.name}"),)))
+                    _add(bindings, a.asname or a.name,
+                         (_classify(f"{node.module}.{a.name}"),), mirror)
 
-    _propagate_aliases(bindings, _alias_pairs(tree))  # R5, as the core
+    _propagate_aliases(bindings, pairs)
+
+    def judge_attribute(node, attr):
+        resolved = _chains(attr, bindings)
+        if any(_dangerous(r) for r in resolved) \
+                or attr.attr in _PROCESS_LEAVES \
+                or (not is_gate and attr.attr in _OLD_LEAVES
+                    and attr.attr not in _PROSE_LEAVES):
+            problems.append(f"{filename}:{node.lineno}: process spawning or "
+                            f"old-stack reference {resolved or attr.attr} "
+                            "in the new chain")
+
+    for match_node, attr in _pattern_attributes(tree):
+        judge_attribute(match_node, attr)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -545,16 +897,8 @@ def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
             elif _dangerous(name):
                 problems.append(f"{filename}:{node.lineno}: process spawning "
                                 f"{name} imported into the new chain")
-        resolved = _chains(node, bindings) \
-            if isinstance(node, ast.Attribute) else []
-        if isinstance(node, ast.Attribute) and (
-                any(_dangerous(r) for r in resolved)
-                or node.attr in _PROCESS_LEAVES
-                or (not is_gate and node.attr in _OLD_LEAVES
-                    and node.attr not in _PROSE_LEAVES)):
-            problems.append(f"{filename}:{node.lineno}: process spawning or "
-                            f"old-stack reference {resolved or node.attr} "
-                            "in the new chain")
+        if isinstance(node, ast.Attribute):
+            judge_attribute(node, node)
         for receiver, name in _lookups(node, bindings):
             if not name:
                 continue
@@ -565,8 +909,9 @@ def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
                 problems.append(f"{filename}:{getattr(node, 'lineno', 0)}: "
                                 f"literal lookup of banned attribute {name!r}")
         if isinstance(node, ast.Call):
-            dotted = _dotted(node.func)
-            resolved = _chains(node.func, bindings)
+            call = _effective_call(node, bindings)
+            dotted = _dotted(call.func)
+            resolved = _chains(call.func, bindings)
             if dotted.rsplit(".", 1)[-1] in _BANNED_CALLS or any(
                     r.rsplit(".", 1)[-1] in _BANNED_CALLS for r in resolved):
                 problems.append(f"{filename}:{node.lineno}: dynamic loading {dotted}")
