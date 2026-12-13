@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""SG-03: backtest new-chain profile allowlist.
+
+Every file under ``scripts/`` is classified: gate, driver, isolated
+mechanism probe, frozen old stack, or the legacy spelling parser
+(advisory, retained, not load-bearing).  Only gate/driver are clean
+code and only they are allowlist-scanned; frozen is not deleted and a
+missing frozen file is red, the probe keeps its isolation markers, and
+an unclassified script of any extension is red.  The driver profile
+has no statistics, process, network or old-stack surface and no API
+for bare numbers.  Threat model: our own drift, not an adversary who
+can edit the gate.  Usage: python -I scripts/clean_chain_gate.py --check .
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import sys
+from pathlib import Path
+
+PROFILE_ROOTS = {
+    "gate-static": {"__future__", "argparse", "ast", "hashlib", "json",
+                    "pathlib", "re", "sys"},
+    "driver": {"__future__", "hashlib", "json", "pathlib", "re"},
+    "legacy-advisory": set(), "probe": set(), "frozen": set(),
+}
+PROBE_MARKERS = ("mechanism_only_local_validation",
+                 "INVALID for this stack and deliberately not produced")
+BANNED_NAMES = {"eval", "exec", "compile", "__import__", "globals",
+                "locals", "vars", "dir", "open", "input", "breakpoint",
+                "setattr", "delattr", "__builtins__", "memoryview"}
+BUILTIN_BASES = {"ValueError", "RuntimeError", "TypeError", "KeyError",
+                 "Exception", "object"}
+BUILTIN_DECORATORS = {"property", "classmethod", "staticmethod"}
+
+
+def _load_registry(path):
+    def no_duplicates(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate registry key {key!r}")
+            out[key] = value
+        return out
+    return json.loads(Path(path).read_text(encoding="utf-8"),
+                      object_pairs_hook=no_duplicates)
+
+
+def _module_of(path):
+    module = path[:-3].replace("/", ".")
+    return module[:-9] if module.endswith(".__init__") else module
+
+
+def _resolve(node, path):
+    """Absolute module name for an ImportFrom in ``path``."""
+    if not node.level:
+        return node.module or ""
+    package = _module_of(path).split(".")
+    if not path.endswith("__init__.py"):
+        package = package[:-1]
+    base = package[:len(package) - node.level + 1]
+    return ".".join(base + ([node.module] if node.module else []))
+
+
+def _imports_of(tree, path):
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found.append((node, {"module": alias.name,
+                                     "binding": alias.asname
+                                     or alias.name.split(".")[0]}))
+        elif isinstance(node, ast.ImportFrom):
+            found.append((node, {
+                "module": _resolve(node, path),
+                "symbols": {a.name: a.asname or a.name for a in node.names}}))
+    return found
+
+
+def check_source(source, *, path, entry):
+    problems = []
+
+    def flag(node, text):
+        problems.append(f"{path}:{getattr(node, 'lineno', 0)}: {text}")
+
+    tree = ast.parse(source, filename=path)
+    profile = entry["profile"]
+    approved = entry.get("imports", [])
+    exemptions = {e["shape"] for e in entry.get("exemptions", [])}
+    modules, symbols, external_symbols = {}, {}, {}
+    for node, found in _imports_of(tree, path):
+        if "*" in found.get("symbols", {}):
+            flag(node, "star import")
+            continue
+        if found not in approved:
+            flag(node, f"import not in the {profile} allowlist: {found}")
+            continue
+        if "binding" in found:
+            modules[found["binding"]] = found["module"]
+        else:
+            for symbol, binding in found["symbols"].items():
+                symbols[binding] = (found["module"], symbol)
+                if not found["module"].startswith(("research", "tools")):
+                    external_symbols[binding] = (found["module"], symbol)
+    bindings = set(modules) | set(symbols)
+    local_classes = {n.name for n in ast.walk(tree)
+                      if isinstance(n, ast.ClassDef)}
+    local_functions = {n.name for n in ast.walk(tree)
+                       if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    exempt_calls = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and ast.unparse(node) in exemptions:
+            exempt_calls.add(id(node.func))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id in bindings and isinstance(node.ctx, (ast.Store, ast.Del)):
+                flag(node, f"imported name {node.id!r} rebound/deleted")
+            if isinstance(node.ctx, ast.Load) and node.id in BANNED_NAMES:
+                flag(node, f"capability {node.id!r} is not in any profile")
+            if isinstance(node.ctx, ast.Load) and node.id == "getattr" \
+                    and id(node) not in exempt_calls:
+                flag(node, "open getattr (exact exemption required)")
+        elif isinstance(node, ast.arg) and node.arg in bindings:
+            flag(node, f"parameter shadows import {node.arg!r}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                               ast.ClassDef)) and node.name in bindings:
+            flag(node, f"definition shadows import {node.name!r}")
+        elif isinstance(node, ast.ExceptHandler) and node.name in bindings:
+            flag(node, f"except target shadows import {node.name!r}")
+        elif isinstance(node, (ast.Global, ast.Nonlocal)) \
+                and bindings & set(node.names):
+            flag(node, "global/nonlocal on an imported name")
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) \
+                and node.name in bindings:
+            flag(node, f"match capture shadows import {node.name!r}")
+        elif isinstance(node, ast.MatchMapping) and node.rest in bindings:
+            flag(node, f"match rest shadows import {node.rest!r}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "type" \
+                    and len(node.args) != 1:
+                flag(node, "type() construction is not in any profile")
+        elif isinstance(node, ast.ClassDef):
+            if node.keywords:
+                flag(node, "metaclass/keyword class construction refused")
+            for base in node.bases:
+                if not isinstance(base, ast.Name) or base.id not in (
+                        local_classes | set(symbols) | BUILTIN_BASES):
+                    flag(node, f"base {ast.unparse(base)!r} is not a local "
+                               "class, approved symbol or plain builtin")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef)):
+            for decorator in node.decorator_list:
+                target = decorator.func if isinstance(decorator, ast.Call) \
+                    else decorator
+                if not isinstance(target, ast.Name) or target.id not in (
+                        set(symbols) | BUILTIN_DECORATORS | local_classes | local_functions):
+                    flag(node, f"decorator {ast.unparse(decorator)!r} refused")
+    # Bare module objects and attribute surfaces.
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in modules \
+                and isinstance(node.ctx, ast.Load):
+            parent = parents.get(id(node))
+            if not (isinstance(parent, ast.Attribute) and parent.value is node):
+                flag(node, f"bare module object {node.id!r} (approved "
+                           "attribute chains only)")
+        if isinstance(node, ast.Attribute):
+            shape = ast.unparse(node)
+            if node.attr == "mro":
+                flag(node, f"reflection through mro(): {shape!r}")
+            if node.attr.startswith("__") and shape not in exemptions:
+                flag(node, f"dunder access {shape!r} (exact exemption required)")
+            if isinstance(node.value, ast.Call) \
+                    and isinstance(node.value.func, ast.Name) \
+                    and node.value.func.id == "type" and shape not in exemptions:
+                flag(node, f"reflection through type(): {shape!r}")
+            chain, cursor = [], node
+            while isinstance(cursor, ast.Attribute):
+                chain.append(cursor.attr)
+                cursor = cursor.value
+            if isinstance(cursor, ast.Name) and cursor.id in modules:
+                full = modules[cursor.id] + "." + ".".join(reversed(chain))
+                if full not in entry.get("attributes", []):
+                    flag(node, f"module attribute {full!r} not approved")
+            elif isinstance(cursor, ast.Name) and cursor.id in external_symbols \
+                    and isinstance(node.value, ast.Name):
+                module, symbol = external_symbols[cursor.id]
+                full = f"{module}.{symbol}.{node.attr}"
+                if full not in entry.get("symbol_attributes", []):
+                    flag(node, f"symbol attribute {full!r} not approved "
+                               "(wall clocks and friends stay out)")
+    return problems
+
+
+
+def check_tree(root) -> list:
+    root = Path(root).resolve()
+    problems = []
+    try:
+        registry = _load_registry(root / "scripts/clean_chain_registry.json")
+    except (ValueError, OSError) as exc:
+        return [f"registry unreadable: {exc}"]
+    if set(registry) != {"schema_version", "threat_model", "files", "non_code"} \
+            or registry["schema_version"] != 1:
+        problems.append("registry shape drift")
+    on_disk = {p.relative_to(root).as_posix()
+               for p in sorted((root / "scripts").rglob("*"))
+               if p.is_file() and "__pycache__" not in p.parts}
+    registered = set(registry["files"]) | set(registry["non_code"])
+    if len(registry["non_code"]) != len(set(registry["non_code"])) \
+            or set(registry["files"]) & set(registry["non_code"]):
+        problems.append("file registered twice")
+    for path in sorted(on_disk - registered):
+        problems.append(f"{path}: unclassified script")
+    for path in sorted(registered - on_disk):
+        problems.append(f"{path}: classified but missing (frozen is not deleted)")
+    for path, entry in sorted(registry["files"].items()):
+        profile = entry.get("profile")
+        if profile not in PROFILE_ROOTS:
+            problems.append(f"{path}: unknown profile {profile!r}")
+            continue
+        if profile == "probe" and (root / path).is_file():
+            text = (root / path).read_text(encoding="utf-8")
+            problems.extend(f"{path}: isolation marker missing: {m!r}"
+                            for m in PROBE_MARKERS if m not in text)
+        if profile in ("legacy-advisory", "probe", "frozen"):
+            if entry.get("imports") or entry.get("attributes"):
+                problems.append(f"{path}: {profile} carries an allowlist "
+                                "it could be mistaken for")
+            continue
+        for exemption in entry.get("exemptions", []):
+            shape = exemption.get("shape", "")
+            if set(exemption) != {"shape", "reason"} or not exemption["reason"] \
+                    or "*" in shape or not any(c in shape for c in "([."):
+                problems.append(f"{path}: broad exemption {shape!r}")
+        for approved in entry.get("imports", []):
+            module = approved["module"]
+            if "*" in json.dumps(approved):
+                problems.append(f"{path}: wildcard approval {approved}")
+            if module.split(".")[0] not in PROFILE_ROOTS[profile]:
+                problems.append(f"{path}: {module!r} is outside the "
+                                f"{profile} profile surface (old stack, "
+                                "probe, statistics and process stay out)")
+        if (root / path).is_file():
+            problems.extend(check_source(
+                (root / path).read_text(encoding="utf-8"),
+                path=path, entry=entry))
+    return problems
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", required=True)
+    args = parser.parse_args()
+    problems = check_tree(args.check)
+    for problem in problems:
+        print(problem)
+    print(f"clean chain gate: {len(problems)} problem(s)")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -47,6 +47,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 NEW_CHAIN = {"scripts/batch0_clean_chain.py"}
+# SG-10: this parser is advisory.  The load-bearing gate/driver and their
+# registry are classified here so the old corpus still sees a complete
+# tree, but they are judged by clean_chain_gate.py, not by this parser.
+GATED_NEW = {"scripts/clean_chain_gate.py", "scripts/clean_chain_driver.py",
+             "scripts/clean_chain_registry.json",
+             "scripts/legacy_migration.md"}
 # The probe imports the old engine on purpose; these markers are what keep
 # it a mechanism probe instead of a backtest, and losing one is red.
 MECHANISM_PROBE_ISOLATED = {
@@ -2003,7 +2009,7 @@ def check_freeze_gate(root: Path = ROOT) -> list:
     scripts = {p.relative_to(root).as_posix()
                for p in (root / "scripts").rglob("*")
                if p.is_file() and "__pycache__" not in p.parts}
-    classified = NEW_CHAIN | FROZEN_OLD | set(MECHANISM_PROBE_ISOLATED)
+    classified = NEW_CHAIN | GATED_NEW | FROZEN_OLD | set(MECHANISM_PROBE_ISOLATED)
     for name in sorted(scripts - classified):
         problems.append(f"{name}: unclassified script (new chain, isolated "
                         "probe or frozen old stack must be declared)")

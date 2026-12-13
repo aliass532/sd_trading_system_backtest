@@ -1,0 +1,141 @@
+{
+ "schema_version": 1,
+ "threat_model": "own mis-wiring and drift; adversary editing gate/CI/registry out of scope",
+ "files": {
+  "scripts/clean_chain_gate.py": {
+   "profile": "gate-static",
+   "imports": [
+    {
+     "module": "__future__",
+     "symbols": {
+      "annotations": "annotations"
+     }
+    },
+    {
+     "module": "argparse",
+     "binding": "argparse"
+    },
+    {
+     "module": "ast",
+     "binding": "ast"
+    },
+    {
+     "module": "json",
+     "binding": "json"
+    },
+    {
+     "module": "sys",
+     "binding": "sys"
+    },
+    {
+     "module": "pathlib",
+     "symbols": {
+      "Path": "Path"
+     }
+    }
+   ],
+   "attributes": [
+    "argparse.ArgumentParser",
+    "ast.AsyncFunctionDef",
+    "ast.Attribute",
+    "ast.Call",
+    "ast.ClassDef",
+    "ast.Del",
+    "ast.ExceptHandler",
+    "ast.FunctionDef",
+    "ast.Global",
+    "ast.Import",
+    "ast.ImportFrom",
+    "ast.Load",
+    "ast.MatchAs",
+    "ast.MatchMapping",
+    "ast.MatchStar",
+    "ast.Name",
+    "ast.Nonlocal",
+    "ast.Store",
+    "ast.arg",
+    "ast.iter_child_nodes",
+    "ast.parse",
+    "ast.unparse",
+    "ast.walk",
+    "json.dumps",
+    "json.loads",
+    "sys.exit"
+   ],
+   "exemptions": [
+    {
+     "shape": "getattr(node, 'lineno', 0)",
+     "reason": "AST line number"
+    }
+   ]
+  },
+  "scripts/clean_chain_driver.py": {
+   "profile": "driver",
+   "imports": [
+    {
+     "module": "__future__",
+     "symbols": {
+      "annotations": "annotations"
+     }
+    },
+    {
+     "module": "hashlib",
+     "binding": "hashlib"
+    },
+    {
+     "module": "json",
+     "binding": "json"
+    },
+    {
+     "module": "re",
+     "binding": "re"
+    },
+    {
+     "module": "pathlib",
+     "symbols": {
+      "Path": "Path"
+     }
+    }
+   ],
+   "attributes": [
+    "hashlib.sha256",
+    "json.loads",
+    "re.fullmatch"
+   ]
+  },
+  "scripts/batch0_clean_chain.py": {
+   "profile": "legacy-advisory"
+  },
+  "scripts/run_local_validation.py": {
+   "profile": "probe"
+  },
+  "scripts/compare_arms.py": {
+   "profile": "frozen"
+  },
+  "scripts/dispatch_arm.py": {
+   "profile": "frozen"
+  },
+  "scripts/fetch_payload.sh": {
+   "profile": "frozen"
+  },
+  "scripts/merge_slices.py": {
+   "profile": "frozen"
+  },
+  "scripts/pack_payload.sh": {
+   "profile": "frozen"
+  },
+  "scripts/report_summary.py": {
+   "profile": "frozen"
+  },
+  "scripts/run_backtest.py": {
+   "profile": "frozen"
+  },
+  "scripts/validate_report.py": {
+   "profile": "frozen"
+  }
+ },
+ "non_code": [
+  "scripts/clean_chain_registry.json",
+  "scripts/legacy_migration.md"
+ ]
+}
