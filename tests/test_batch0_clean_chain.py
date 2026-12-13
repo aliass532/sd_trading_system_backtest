@@ -159,5 +159,50 @@ class PassthroughAndLedgerTests(unittest.TestCase):
                 b0.append_ledger_row(ledger, _row(first["record_sha256"], "x"))
 
 
+    def test_bt0_01_r3_bindings_pty_literals_and_script_surface(self):
+        for source in (
+                "import os as o\ncmd = 'python scripts/run_backtest.py'\no.system(cmd)\n",
+                "from os import system\ncmd = 'x'\nsystem(cmd)\n",
+                "from os import execv as e\ne('x', [])\n",
+                "import pty\npty.spawn(['python', 'x.py'])\n",
+                "import os\nf = os.system\n",
+                "import multiprocessing\n",
+                "x = 'run_backtest'\n",
+                "_BANNED_PREFIXES = ('run_backtest',)\n",
+        ):
+            self.assertTrue(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), source)
+        self.assertEqual(b0.check_new_chain_source(
+            "import json\nimport os\nx = os.environ\n",
+            filename="scripts/newchain.py"), [])
+        for name in ("evil.bash", "evil", "evil.zsh"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                shutil.copytree(ROOT / "scripts", root / "scripts",
+                                ignore=shutil.ignore_patterns("__pycache__"))
+                (root / "scripts" / "nested").mkdir()
+                (root / "scripts" / "nested" / name).write_text(
+                    "python scripts/run_backtest.py\n")
+                self.assertTrue(any(name in q and "unclassified" in q
+                                    for q in b0.check_freeze_gate(root)), name)
+
+    def test_bt0_02_r3_duplicate_keys_and_nan_refuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "d.json"
+            good = {"fixture": True, "n": 1}
+            digest = hashlib.sha256(json.dumps(
+                good, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False).encode()).hexdigest()
+            path.write_text('{"fixture": false,' + json.dumps(good)[1:])
+            with self.assertRaises(b0.CleanChainError):
+                b0.declaration_ref(path, digest)
+            path.write_text('{"a": {"b": 1, "b": 2}}')
+            with self.assertRaises(b0.CleanChainError):
+                b0.declaration_ref(path, digest)
+            path.write_text('{"fixture": NaN}')
+            with self.assertRaises(b0.CleanChainError):
+                b0.declaration_ref(path, digest)
+
+
 if __name__ == "__main__":
     unittest.main()

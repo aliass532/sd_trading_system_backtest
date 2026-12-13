@@ -15,7 +15,8 @@ scanned for old-stack imports.  The mechanism probe
 why it carries isolation markers, produces mechanism counts only, and may
 not be imported by the new chain.  Static limits: computed module names
 (string concatenation, decoding, ``getattr`` with a computed name) and
-callables handed in by a caller are not caught.
+callables handed in by a caller are not caught.  Bindings are
+resolved, so aliases/from-imports are not a way around it (R3).
 
 BT0-02: a declaration passes through as a file name plus a verified hash.
 Its semantics are validated in the core repo; pins never arrive through a
@@ -65,11 +66,13 @@ _BANNED_PREFIXES = (
     "report_summary", "validate_report",
 )
 _BANNED_CALLS = {"__import__", "import_module", "eval", "exec", "compile"}
-_BANNED_MODULES = ("importlib", "runpy", "pkgutil", "subprocess")
-# Process spawning in ordinary spellings (R2: subprocess/os.system running
-# an old script was green).  The new chain spawns nothing.
-_BANNED_CALL_DOTTED = {"os.system", "os.popen", "os.posix_spawn",
-                       "os.posix_spawnp", "os.fork"}
+_BANNED_MODULES = ("importlib", "runpy", "pkgutil", "subprocess", "pty",
+                   "multiprocessing", "ctypes")
+# Process spawning in ordinary spellings (R2/R3: subprocess, aliased and
+# from-imported os.system/exec, pty.spawn running an old script were
+# green).  The new chain spawns nothing.
+_DANGEROUS = {"os.system", "os.popen", "os.posix_spawn", "os.posix_spawnp",
+              "os.fork", "os.startfile"}
 _OLD_LEAVES = {name.rsplit(".", 1)[-1] for name in _BANNED_PREFIXES} | \
     {"testing", "replay", "simulation"}
 
@@ -84,34 +87,74 @@ def _banned(name: str) -> bool:
 
 
 def _literal_is_old(value: str) -> bool:
-    """A call argument naming an old module/script, path spellings included."""
-    if _banned(value):
+    """A literal naming an old module/script, path spellings included."""
+    if any(value == p or value.startswith(p + ".") for p in _BANNED_PREFIXES):
         return True
-    leaf = value.replace("\\", "/").rsplit("/", 1)[-1]
-    leaf = leaf[:-3] if leaf.endswith(".py") else leaf
-    return leaf in _OLD_LEAVES or any(
-        f"/{name}.py" in value or value.startswith(f"{name}.py")
-        or f" {name}.py" in value for name in _OLD_LEAVES)
+    # Token-bounded leaf, with or without .py: "python scripts/run_backtest.py",
+    # "run_backtest", "x/tp_replay.py" -- but not a longer identifier.
+    return any(re.search(rf"(?<![0-9A-Za-z_]){re.escape(name)}(?:\\.py)?"
+                         r"(?![0-9A-Za-z_])", value) for name in _OLD_LEAVES)
+
+
+def _dotted(node) -> str:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def _dangerous(resolved: str) -> bool:
+    return resolved in _DANGEROUS or resolved.startswith(("os.exec", "os.spawn"))
 
 
 def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
     """Old-stack contact in one new-chain source text, naming the module.
 
-    Absolute and relative imports, dynamic loading, process spawning
-    (``subprocess``, ``os.system``/exec/spawn) and old module/script
-    literals in call arguments are red.  Registry tuples in this file
-    are not call arguments, so no basename exemption is needed (R2).
+    Import bindings are resolved first (R3, as the core ``_boundaries``
+    gate already did): aliases and from-imports of process functions are
+    the same functions, a dangerous reference is red whether or not this
+    file calls it, and an old module/script literal is red wherever it
+    sits, not only inside a call.  Docstrings are prose, not literals.
+    Registry assignments may spell the banned names only in this gate
+    file itself.  Computed names remain the stated static limit.
     """
     problems = []
     tree = ast.parse(source, filename=filename)
-    # Only the registry assignment nodes themselves may spell banned
-    # prefixes -- not the same string anywhere else, in any file.
-    registry_nodes = {id(n) for node in ast.walk(tree)
-                      if isinstance(node, ast.Assign) and any(
-                          isinstance(x, ast.Name) and x.id in
-                          ("_BANNED_PREFIXES", "_BANNED_MODULES")
-                          for x in node.targets)
-                      for n in ast.walk(node)}
+    is_gate = Path(filename).resolve() == Path(__file__).resolve() \
+        or filename == "scripts/batch0_clean_chain.py"
+    registry = ("NEW_CHAIN", "MECHANISM_PROBE_ISOLATED", "FROZEN_OLD",
+                "_BANNED_PREFIXES", "_BANNED_MODULES", "_OLD_LEAVES")
+    exempt = {id(n) for node in ast.walk(tree) if is_gate
+              and isinstance(node, ast.Assign) and any(
+                  isinstance(x, ast.Name) and x.id in registry
+                  for x in node.targets)
+              for n in ast.walk(node)}
+    for node in ast.walk(tree):          # docstrings are not executable
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                             ast.AsyncFunctionDef)) and node.body \
+                and isinstance(node.body[0], ast.Expr) \
+                and isinstance(node.body[0].value, ast.Constant):
+            exempt.add(id(node.body[0].value))
+
+    bindings = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                bindings[a.asname or a.name.split(".")[0]] = \
+                    a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            for a in node.names:
+                if a.name != "*":
+                    bindings[a.asname or a.name] = f"{node.module}.{a.name}"
+
+    def resolve(dotted: str) -> str:
+        head, _, rest = dotted.partition(".")
+        origin = bindings.get(head)
+        return f"{origin}.{rest}" if origin and rest else origin or dotted
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names = [a.name for a in node.names]
@@ -137,39 +180,37 @@ def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
         for name in names:
             if _banned(name):
                 problems.append(f"{filename}:{node.lineno}: old-stack import {name}")
-        if isinstance(node, ast.Call):
-            dotted = ast.unparse(node.func)
-            leaf = dotted.rsplit(".", 1)[-1]
-            if leaf in _BANNED_CALLS:
-                problems.append(f"{filename}:{node.lineno}: dynamic loading {leaf}")
-            if dotted in _BANNED_CALL_DOTTED or dotted.startswith(
-                    ("os.exec", "os.spawn")) or dotted.split(".")[0] == "subprocess":
+            elif _dangerous(name):
                 problems.append(f"{filename}:{node.lineno}: process spawning "
-                                f"{dotted} in the new chain")
-            for sub_node in ast.walk(node):
-                if isinstance(sub_node, ast.Constant) \
-                        and isinstance(sub_node.value, str) \
-                        and _literal_is_old(sub_node.value):
-                    problems.append(f"{filename}:{node.lineno}: old-stack "
-                                    f"literal {sub_node.value!r} in a call")
+                                f"{name} imported into the new chain")
+        if isinstance(node, ast.Attribute) and _dangerous(resolve(_dotted(node))):
+            problems.append(f"{filename}:{node.lineno}: process spawning "
+                            f"{resolve(_dotted(node))} in the new chain")
+        if isinstance(node, ast.Call):
+            dotted = _dotted(node.func)
+            resolved = resolve(dotted)
+            if dotted.rsplit(".", 1)[-1] in _BANNED_CALLS \
+                    or resolved.rsplit(".", 1)[-1] in _BANNED_CALLS:
+                problems.append(f"{filename}:{node.lineno}: dynamic loading {dotted}")
+            if _dangerous(resolved) or _banned(resolved.split(".")[0]) \
+                    and resolved.split(".")[0] in _BANNED_MODULES:
+                problems.append(f"{filename}:{node.lineno}: process spawning "
+                                f"{resolved} in the new chain")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) \
-                and _banned(node.value) and "." in node.value:
-            # A dotted banned module path anywhere is a dynamic-loading
-            # string; bare registry names above are single tokens/paths
-            # checked at call sites, where they could actually run.
-            if id(node) not in registry_nodes:
-                problems.append(f"{filename}:{node.lineno}: "
-                                f"old-stack module literal {node.value!r}")
+                and id(node) not in exempt and _literal_is_old(node.value):
+            problems.append(f"{filename}:{node.lineno}: old-stack literal "
+                            f"{node.value!r}")
     return problems
 
 def check_freeze_gate(root: Path = ROOT) -> list:
     """Classify every script; scan the new chain; verify the probe markers."""
     problems = []
-    # R2: recursive -- a nested script is a script, and unclassified is red.
+    # R2/R3: recursive, and suffix-blind -- everything under scripts/ is
+    # script surface (.bash, extensionless and the next spelling too),
+    # and unclassified is red.
     scripts = {p.relative_to(root).as_posix()
                for p in (root / "scripts").rglob("*")
-               if p.is_file() and p.suffix in (".py", ".sh")
-               and "__pycache__" not in p.parts}
+               if p.is_file() and "__pycache__" not in p.parts}
     classified = NEW_CHAIN | FROZEN_OLD | set(MECHANISM_PROBE_ISOLATED)
     for name in sorted(scripts - classified):
         problems.append(f"{name}: unclassified script (new chain, isolated "
@@ -206,8 +247,8 @@ def declaration_ref(path, expected_sha256: str) -> dict:
         raise CleanChainError(f"declaration file missing: {path.name}")
     raw = path.read_bytes()
     try:
-        declaration = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        declaration = _strict_json_loads(raw)
+    except (ValueError, UnicodeDecodeError) as exc:
         raise CleanChainError(f"declaration file is not JSON: {exc}") from exc
     if not isinstance(declaration, dict):
         raise CleanChainError("declaration file must contain a JSON object")
@@ -220,8 +261,24 @@ def declaration_ref(path, expected_sha256: str) -> dict:
 
 def _canonical_sha256(obj) -> str:
     return hashlib.sha256(json.dumps(
-        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    ).hexdigest()
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        allow_nan=False).encode()).hexdigest()
+
+
+def _strict_json_loads(text):
+    """One reading only (R3): duplicate keys and NaN/Infinity refuse,
+    matching the core ``strict_json_loads``."""
+    def no_duplicates(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            out[key] = value
+        return out
+    def no_constant(name):
+        raise ValueError(f"{name} is not JSON")
+    return json.loads(text, object_pairs_hook=no_duplicates,
+                      parse_constant=no_constant)
 
 
 def _anchor_path(path: Path) -> Path:
@@ -275,9 +332,9 @@ def append_ledger_row(path, row: dict) -> dict:
                 path.read_text(encoding="utf-8").splitlines(), 1):
             if not line.strip():
                 raise CleanChainError(f"{path.name}:{number}: blank ledger line")
-            existing.append(json.loads(line))
+            existing.append(_strict_json_loads(line))
     side = _anchor_path(path)
-    anchor = json.loads(side.read_text(encoding="utf-8")) if side.exists() else None
+    anchor = _strict_json_loads(side.read_text(encoding="utf-8")) if side.exists() else None
     if existing and anchor is None:
         raise CleanChainError("refusing to append to an unanchored ledger")
     if not existing and anchor is not None and anchor.get("rows"):
@@ -292,7 +349,8 @@ def append_ledger_row(path, row: dict) -> dict:
                               "(edited history, a missing row, or the wrong book)")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n")
+        handle.write(json.dumps(row, sort_keys=True, ensure_ascii=False,
+                                    allow_nan=False) + "\n")
     tmp = side.with_name(side.name + ".tmp")
     tmp.write_text(json.dumps({"rows": len(existing) + 1,
                                "head_record_sha256": row["record_sha256"]},
