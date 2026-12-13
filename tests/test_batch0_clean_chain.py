@@ -247,5 +247,29 @@ class PassthroughAndLedgerTests(unittest.TestCase):
                                  "head_record_sha256": first["record_sha256"]}))
 
 
+    def test_bt0_01_r5_literal_lookup_surface_and_os_aliases_are_red(self):
+        for source in (
+                "import posix\nposix.system(cmd)\n",
+                "import nt\nnt.fork()\n",
+                "from posix import execv\n",
+                "import _winapi\n",
+                "import os\nos.__dict__.get('system')(cmd)\n",
+                "import os\ndict.get(vars(os), 'system')\n",
+                "import os\nobject.__getattribute__(os, 'system')(cmd)\n",
+                "import os\n(o := os).system(cmd)\n",
+                "import os, sys\no = sys if c else os\no.system(cmd)\n",
+                "from operator import methodcaller\nimport os\n"
+                "methodcaller('system', cmd)(os)\n",
+                "import os\nglobals()['os'].system(cmd)\n",
+        ):
+            self.assertTrue(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), source)
+        for source in ("x = d.get('window')\n", "x = record.system\n",
+                       "import os\nx = os.path.join(a, b)\n",
+                       "import asyncio\nasyncio.sleep(1)\n"):
+            self.assertEqual(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), [], source)
+
+
 if __name__ == "__main__":
     unittest.main()

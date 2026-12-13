@@ -81,7 +81,9 @@ _DANGEROUS = {"os.system", "os.startfile",
               "asyncio.create_subprocess_shell",
               "concurrent.futures.ProcessPoolExecutor"}
 _PROCESS_MODULES = ("subprocess", "multiprocessing", "pty", "ctypes",
-                    "asyncio.subprocess", "concurrent.futures.process")
+                    "asyncio.subprocess", "concurrent.futures.process",
+                    "_posixsubprocess", "_winapi", "_ctypes",
+                    "_multiprocessing", "_subprocess")  # R5, as the core
 _PROCESS_FAMILIES = ("os.exec", "os.spawn", "os.posix_spawn", "os.fork",
                      "os.popen")   # execv/execlpe/spawnvp/forkpty/popen2...
 _PROCESS_LEAVES = {"create_subprocess_exec", "create_subprocess_shell",
@@ -116,45 +118,238 @@ def _literal_is_old(value: str) -> bool:
                          r"(?![0-9A-Za-z_])", value) for name in _OLD_LEAVES)
 
 
-def _dotted(node) -> str:
-    parts = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if isinstance(node, ast.Name):
-        parts.append(node.id)
-    return ".".join(reversed(parts))
-
 
 def _dangerous(resolved: str) -> bool:
+    resolved = _canonical(resolved)
     return resolved in _DANGEROUS \
         or any(resolved == m or resolved.startswith(m + ".")
                for m in _PROCESS_MODULES) \
         or resolved.startswith(_PROCESS_FAMILIES)
 
 
-def _lookups(node) -> list:
-    """(receiver dotted or None, literal name) looked up by string (R4):
-    ``getattr(os, 'system')``, ``__getattribute__``, ``attrgetter`` and
-    ``__dict__[...]`` are the attribute spelled as a literal; a computed
-    name stays the stated static limit."""
-    def literal(expr):
-        return expr.value if isinstance(expr, ast.Constant) \
-            and isinstance(expr.value, str) else None
+# R5: one literal-lookup surface, not a list of spellings a probe used.
+# An expression resolves to every dotted chain it can statically be:
+# names and attributes, inline bindings (walrus, conditional and boolean
+# branches), and every ordinary way Python looks a literal name up --
+# ``getattr``, receiver and ``object.__getattribute__``/``__getattr__``,
+# ``__dict__``/``vars()`` mappings by subscript, ``.get``/``.pop``/
+# ``.setdefault``/``__getitem__`` (``dict.get`` unbound included),
+# ``globals()``/``locals()``/``sys.modules`` namespaces, and
+# ``operator.attrgetter``/``itemgetter``/``methodcaller`` applied or not.
+# A computed, concatenated or decoded name returns nothing and stays the
+# stated static limit; an ordinary mapping (``d.get('window')``) is not a
+# module namespace and stays legal.  ``posix`` and ``nt`` are ``os`` under
+# its platform names, so they canonicalise to it before any judgement.
+_OS_ALIASES = {"posix": "os", "nt": "os"}
 
-    if isinstance(node, ast.Call):
-        leaf = _dotted(node.func).rsplit(".", 1)[-1]
-        if leaf == "getattr" and len(node.args) >= 2:
-            return [(_dotted(node.args[0]), literal(node.args[1]))]
-        if leaf == "__getattribute__" and node.args \
-                and isinstance(node.func, ast.Attribute):
-            return [(_dotted(node.func.value), literal(node.args[0]))]
-        if leaf == "attrgetter" and node.args:
-            return [(None, literal(node.args[0]))]
-    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) \
-            and node.value.attr == "__dict__":
-        return [(_dotted(node.value.value), literal(node.slice))]
+
+def _canonical(name: str) -> str:
+    head, dot, rest = name.partition(".")
+    return _OS_ALIASES.get(head, head) + dot + rest
+
+
+def _literal(expr):
+    return expr.value if isinstance(expr, ast.Constant) \
+        and isinstance(expr.value, str) else None
+
+
+def _leaf(node) -> str:
+    while isinstance(node, ast.NamedExpr):
+        node = node.value
+    return node.attr if isinstance(node, ast.Attribute) else \
+        node.id if isinstance(node, ast.Name) else ""
+
+
+_LOOKUP_FUNCTIONS = {"getattr", "vars", "globals", "locals", "attrgetter",
+                     "itemgetter", "methodcaller", "__getattribute__",
+                     "__getattr__", "get", "pop", "setdefault", "__getitem__"}
+
+
+def _func_leaf(func, bindings=None) -> str:
+    """A lookup function under an alias is that function (R5:
+    ``attrgetter as ag``, ``g = getattr``)."""
+    if bindings and isinstance(func, (ast.Name, ast.Attribute, ast.NamedExpr)):
+        for chain in _chains(func, bindings):
+            for resolved in _resolve_all(bindings, chain):
+                if resolved.rsplit(".", 1)[-1] in _LOOKUP_FUNCTIONS:
+                    return resolved.rsplit(".", 1)[-1]
+    return _leaf(func)
+
+
+def _chains(node, bindings=None) -> list:
+    """Every dotted chain an expression can statically denote (R5)."""
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, ast.NamedExpr):
+        return _chains(node.value, bindings)
+    if isinstance(node, ast.IfExp):
+        found = _chains(node.body, bindings) + _chains(node.orelse, bindings)
+    elif isinstance(node, ast.BoolOp):
+        found = [c for value in node.values for c in _chains(value, bindings)]
+    elif isinstance(node, ast.Attribute):
+        found = [f"{c}.{node.attr}" for c in _chains(node.value, bindings)]
+    elif isinstance(node, (ast.Call, ast.Subscript)):
+        found = [f"{receiver}.{name}" if receiver else name
+                 for receiver, name in _lookups(node, bindings)
+                 if name and receiver is not None]
+    else:
+        return []
+    return list(dict.fromkeys(found))
+
+
+def _dotted(node) -> str:
+    chains = _chains(node)
+    return chains[0] if chains else _leaf(node)
+
+
+def _mapping(node, bindings=None):
+    """Receivers whose namespace ``node`` is, or None if it is not one.
+
+    ``''`` is an absolute namespace (``globals()``/``locals()``/
+    ``sys.modules``: the literal key is the chain); any other receiver is
+    the object whose ``__dict__``/``vars()`` this is.
+    """
+    while isinstance(node, ast.NamedExpr):
+        node = node.value
+    if isinstance(node, ast.Call) and _func_leaf(node.func, bindings) in (
+            "vars", "globals", "locals"):
+        if _func_leaf(node.func, bindings) == "vars" and node.args:
+            return _chains(node.args[0], bindings) or None
+        return [""]
+    receivers = []
+    for chain in _chains(node, bindings):
+        if chain.endswith(".__dict__"):
+            receivers.append(chain[:-len(".__dict__")])
+        elif chain in ("sys.modules", "__builtins__"):
+            receivers.append("")
+    return receivers or None
+
+
+def _lookups(node, bindings=None) -> list:
+    """(receiver chain, '' for a namespace, or None if unseen, literal
+    name) pairs a node looks up by string -- the one surface above."""
+    def pairs(receivers, names):
+        return [(receiver, name) for receiver in (receivers or [None])
+                for name in names]
+
+    if isinstance(node, ast.Subscript):
+        receivers = _mapping(node.value, bindings)
+        return pairs(receivers, [_literal(node.slice)]) \
+            if receivers is not None else []
+    if not isinstance(node, ast.Call):
+        return []
+    func = node.func
+    while isinstance(func, ast.NamedExpr):
+        func = func.value
+    if isinstance(func, ast.Call) and _func_leaf(func.func, bindings) in (
+            "attrgetter", "itemgetter", "methodcaller"):
+        # ``attrgetter('system')(os)``: the receiver is the outer call's.
+        kind = _func_leaf(func.func, bindings)
+        names = [_literal(a) for a in
+                 (func.args[:1] if kind == "methodcaller" else func.args)]
+        if not node.args:
+            return pairs(None, names)
+        receivers = _mapping(node.args[0], bindings) if kind == "itemgetter" \
+            else _chains(node.args[0], bindings)
+        return pairs(receivers, names)
+    leaf = _func_leaf(func, bindings)
+    if leaf in ("attrgetter", "itemgetter"):
+        return pairs(None, [_literal(a) for a in node.args])
+    if leaf == "methodcaller" and node.args:
+        return pairs(None, [_literal(node.args[0])])
+    if leaf == "getattr" and len(node.args) >= 2:
+        return pairs(_chains(node.args[0], bindings), [_literal(node.args[1])])
+    if leaf in ("__getattribute__", "__getattr__"):
+        if len(node.args) >= 2:   # object.__getattribute__(os, 'system')
+            return pairs(_chains(node.args[0], bindings), [_literal(node.args[1])])
+        if node.args and isinstance(func, ast.Attribute):
+            return pairs(_chains(func.value, bindings), [_literal(node.args[0])])
+    if leaf in ("get", "pop", "setdefault", "__getitem__") \
+            and isinstance(func, ast.Attribute) and node.args:
+        receivers = _mapping(func.value, bindings)
+        if receivers is not None:
+            return pairs(receivers, [_literal(node.args[0])])
+        if _dotted(func.value) == "dict" and len(node.args) >= 2:
+            receivers = _mapping(node.args[0], bindings)   # dict.get(vars(os), 'x')
+            if receivers is not None:
+                return pairs(receivers, [_literal(node.args[1])])
     return []
+
+
+def _resolve_all(bindings: dict, dotted: str) -> list:
+    """A chain under every origin its head can be bound to (R5: a name
+    bound on either conditional branch, or rebound, keeps both)."""
+    head, _, rest = dotted.partition(".")
+    origins = bindings.get(head) or (dotted,)
+    if head not in bindings:
+        return [_canonical(dotted)]
+    return list(dict.fromkeys(
+        _canonical(f"{origin}.{rest}" if rest else origin)
+        for origin in origins))
+
+
+def _lookup_chains(bindings: dict, receiver, name: str) -> list:
+    if receiver is None:
+        return []
+    if receiver == "":
+        return [_canonical(name)]
+    return [f"{resolved}.{name}"
+            for resolved in _resolve_all(bindings, receiver)]
+
+
+def _alias_pairs(tree) -> list:
+    """(target, value) for every ordinary binding: assignment, annotated
+    assignment, walrus anywhere in an expression, and parameter defaults
+    (``lambda o=os: ...`` binds ``o`` as surely as ``o = os``)."""
+    pairs = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            pairs.extend((t, node.value) for t in node.targets)
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) \
+                and node.value is not None:
+            pairs.append((node.target, node.value))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                               ast.Lambda)):
+            args = node.args
+            positional = args.posonlyargs + args.args
+            pairs.extend((ast.Name(id=a.arg), d) for a, d in zip(
+                positional[len(positional) - len(args.defaults):],
+                args.defaults))
+            pairs.extend((ast.Name(id=a.arg), d) for a, d in
+                         zip(args.kwonlyargs, args.kw_defaults) if d)
+    return pairs
+
+
+def _propagate_aliases(bindings: dict, pairs: list) -> dict:
+    def flatten(target, value):
+        if isinstance(target, (ast.Tuple, ast.List)) \
+                and isinstance(value, (ast.Tuple, ast.List)) \
+                and len(target.elts) == len(value.elts):
+            for t, v in zip(target.elts, value.elts):
+                yield from flatten(t, v)
+        elif isinstance(target, ast.Name):
+            yield target.id, value
+
+    for name in ("getattr", "vars", "globals", "locals"):
+        bindings.setdefault(name, (name,))
+    for _ in range(len(pairs) + 2):
+        changed = False
+        for target, value in pairs:
+            for name, expr in flatten(target, value):
+                origins = []
+                for chain in _chains(expr, bindings):
+                    if chain.split(".")[0] in bindings or not isinstance(
+                            expr, (ast.Name, ast.Attribute)):
+                        origins.extend(_resolve_all(bindings, chain))
+                merged = tuple(dict.fromkeys(
+                    bindings.get(name, ()) + tuple(origins)))
+                if origins and merged != bindings.get(name):
+                    bindings[name] = merged
+                    changed = True
+        if not changed:
+            break
+    return bindings
+
 
 
 def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
@@ -191,52 +386,17 @@ def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                bindings[a.asname or a.name.split(".")[0]] = \
-                    a.name if a.asname else a.name.split(".")[0]
+                key = a.asname or a.name.split(".")[0]
+                bindings[key] = tuple(dict.fromkeys(bindings.get(key, ()) + (
+                    a.name if a.asname else a.name.split(".")[0],)))
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
             for a in node.names:
                 if a.name != "*":
-                    bindings[a.asname or a.name] = f"{node.module}.{a.name}"
+                    key = a.asname or a.name
+                    bindings[key] = tuple(dict.fromkeys(
+                        bindings.get(key, ()) + (f"{node.module}.{a.name}",)))
 
-    def _resolve0(dotted: str) -> str:
-        head, _, rest = dotted.partition(".")
-        origin = bindings.get(head)
-        return f"{origin}.{rest}" if origin and rest else origin or dotted
-
-    pairs = []
-    for node in ast.walk(tree):          # R4: ``o = os`` is os
-        if isinstance(node, ast.Assign):
-            pairs.extend((t, node.value) for t in node.targets)
-        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) \
-                and node.value is not None:
-            pairs.append((node.target, node.value))
-
-    def flatten(target, value):
-        if isinstance(target, (ast.Tuple, ast.List)) \
-                and isinstance(value, (ast.Tuple, ast.List)) \
-                and len(target.elts) == len(value.elts):
-            for t, v in zip(target.elts, value.elts):
-                yield from flatten(t, v)
-        elif isinstance(target, ast.Name):
-            yield target.id, value
-
-    for _ in range(len(pairs) + 1):
-        changed = False
-        for target, value in pairs:
-            for name, expr in flatten(target, value):
-                dotted = _dotted(expr) if isinstance(
-                    expr, (ast.Name, ast.Attribute)) else ""
-                if dotted and dotted.split(".")[0] in bindings \
-                        and bindings.get(name) != _resolve0(dotted):
-                    bindings[name] = _resolve0(dotted)
-                    changed = True
-        if not changed:
-            break
-
-    def resolve(dotted: str) -> str:
-        head, _, rest = dotted.partition(".")
-        origin = bindings.get(head)
-        return f"{origin}.{rest}" if origin and rest else origin or dotted
+    _propagate_aliases(bindings, _alias_pairs(tree))  # R5, as the core
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -266,30 +426,35 @@ def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
             elif _dangerous(name):
                 problems.append(f"{filename}:{node.lineno}: process spawning "
                                 f"{name} imported into the new chain")
+        resolved = [r for c in _chains(node, bindings)
+                    for r in _resolve_all(bindings, c)] \
+            if isinstance(node, ast.Attribute) else []
         if isinstance(node, ast.Attribute) and (
-                _dangerous(resolve(_dotted(node)))
+                any(_dangerous(r) for r in resolved)
                 or node.attr in _PROCESS_LEAVES
                 or (not is_gate and node.attr in _OLD_LEAVES
                     and node.attr not in _PROSE_LEAVES)):
             problems.append(f"{filename}:{node.lineno}: process spawning or "
-                            f"old-stack reference {resolve(_dotted(node))} "
+                            f"old-stack reference {resolved or node.attr} "
                             "in the new chain")
-        for receiver, name in _lookups(node):
+        for receiver, name in _lookups(node, bindings):
             if not name:
                 continue
-            chain = f"{resolve(receiver)}.{name}" if receiver else ""
-            if name in _LOOKUP_LEAVES or _dangerous(chain) or _banned(chain) \
+            chains = _lookup_chains(bindings, receiver, name)
+            if set(name.split(".")) & _LOOKUP_LEAVES or any(
+                    _dangerous(c) or _banned(c) for c in chains) \
                     or _literal_is_old(name):
                 problems.append(f"{filename}:{getattr(node, 'lineno', 0)}: "
                                 f"literal lookup of banned attribute {name!r}")
         if isinstance(node, ast.Call):
             dotted = _dotted(node.func)
-            resolved = resolve(dotted)
-            if dotted.rsplit(".", 1)[-1] in _BANNED_CALLS \
-                    or resolved.rsplit(".", 1)[-1] in _BANNED_CALLS:
+            resolved = [r for c in _chains(node.func, bindings)
+                        for r in _resolve_all(bindings, c)]
+            if dotted.rsplit(".", 1)[-1] in _BANNED_CALLS or any(
+                    r.rsplit(".", 1)[-1] in _BANNED_CALLS for r in resolved):
                 problems.append(f"{filename}:{node.lineno}: dynamic loading {dotted}")
-            if _dangerous(resolved) or _banned(resolved.split(".")[0]) \
-                    and resolved.split(".")[0] in _BANNED_MODULES:
+            if any(_dangerous(r) or r.split(".")[0] in _BANNED_MODULES
+                   for r in resolved):
                 problems.append(f"{filename}:{node.lineno}: process spawning "
                                 f"{resolved} in the new chain")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) \
