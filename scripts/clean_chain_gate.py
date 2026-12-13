@@ -78,6 +78,26 @@ def _imports_of(tree, path):
     return found
 
 
+def _scopes(tree):
+    """Qualname of the enclosing scope for every node (exemptions are
+    bound to the place they were registered, not to a text shape that
+    can be copied into a new open-ended helper)."""
+    scopes = {}
+
+    def visit(node, scope):
+        scopes[id(node)] = scope
+        for child in ast.iter_child_nodes(node):
+            inner = scope
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                  ast.ClassDef)):
+                inner = child.name if scope == "<module>" \
+                    else scope + "." + child.name
+            visit(child, inner)
+
+    visit(tree, "<module>")
+    return scopes
+
+
 def check_source(source, *, path, entry):
     problems = []
 
@@ -87,7 +107,21 @@ def check_source(source, *, path, entry):
     tree = ast.parse(source, filename=path)
     profile = entry["profile"]
     approved = entry.get("imports", [])
-    exemptions = {e["shape"] for e in entry.get("exemptions", [])}
+    scopes = _scopes(tree)
+    # SG-R2: an exemption is (shape, scope, count).  The same text in a
+    # new function, or one occurrence more than registered, is not the
+    # registered place and stays refused.
+    allowance = {(e["shape"], e.get("scope")): e.get("count", 0)
+                 for e in entry.get("exemptions", [])}
+    exempt_ids = set()
+    candidates = sorted(
+        (n for n in ast.walk(tree) if isinstance(n, (ast.Call, ast.Attribute))),
+        key=lambda n: (n.lineno, n.col_offset))
+    for node in candidates:
+        key = (ast.unparse(node), scopes[id(node)])
+        if allowance.get(key, 0) > 0:
+            allowance[key] -= 1
+            exempt_ids.add(id(node))
     modules, symbols, external_symbols = {}, {}, {}
     for node, found in _imports_of(tree, path):
         if "*" in found.get("symbols", {}):
@@ -108,21 +142,25 @@ def check_source(source, *, path, entry):
                       if isinstance(n, ast.ClassDef)}
     local_functions = {n.name for n in ast.walk(tree)
                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    exempt_calls = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and ast.unparse(node) in exemptions:
-            exempt_calls.add(id(node.func))
+    exempt_calls = {id(n.func) for n in ast.walk(tree)
+                    if isinstance(n, ast.Call) and id(n) in exempt_ids}
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
             if node.id in bindings and isinstance(node.ctx, (ast.Store, ast.Del)):
                 flag(node, f"imported name {node.id!r} rebound/deleted")
+            if node.id.startswith("__") and node.id.endswith("__") \
+                    and node.id not in entry.get("dunder_names", []):
+                flag(node, f"dynamic dunder name {node.id!r} is not "
+                           "registered for this file (loader/spec/builtins "
+                           "and friends stay out by default)")
             if isinstance(node.ctx, ast.Load) and node.id in BANNED_NAMES:
                 flag(node, f"capability {node.id!r} is not in any profile")
             if isinstance(node.ctx, ast.Load) and node.id == "getattr" \
                     and id(node) not in exempt_calls:
                 flag(node, "open getattr (exact exemption required)")
-        elif isinstance(node, ast.arg) and node.arg in bindings:
-            flag(node, f"parameter shadows import {node.arg!r}")
+        elif isinstance(node, ast.arg) and (node.arg in bindings or (
+                node.arg.startswith("__") and node.arg.endswith("__"))):
+            flag(node, f"parameter shadows import or is dynamic {node.arg!r}")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
                                ast.ClassDef)) and node.name in bindings:
             flag(node, f"definition shadows import {node.name!r}")
@@ -172,11 +210,25 @@ def check_source(source, *, path, entry):
             shape = ast.unparse(node)
             if node.attr == "mro":
                 flag(node, f"reflection through mro(): {shape!r}")
-            if node.attr.startswith("__") and shape not in exemptions:
+            if node.attr not in entry.get("attribute_names", []):
+                flag(node, f"attribute {node.attr!r} is not in this file's "
+                           "registered attribute surface (a wall clock or "
+                           "effect reached through an instance, a stored "
+                           "type() or any other receiver is still outside "
+                           "the surface; new attributes are a registry diff)")
+            if isinstance(node.ctx, (ast.Store, ast.Del)) and not (
+                    isinstance(node.value, ast.Name)
+                    and node.value.id == "self") \
+                    and shape not in entry.get("mutations", []):
+                flag(node, f"attribute mutation {shape!r} refused: managed "
+                           "code mutates only its own instance (self.<attr>) "
+                           "or a registered mutation, never an approved "
+                           "module/symbol or an object handed to it")
+            if node.attr.startswith("__") and id(node) not in exempt_ids:
                 flag(node, f"dunder access {shape!r} (exact exemption required)")
             if isinstance(node.value, ast.Call) \
                     and isinstance(node.value.func, ast.Name) \
-                    and node.value.func.id == "type" and shape not in exemptions:
+                    and node.value.func.id == "type" and id(node) not in exempt_ids:
                 flag(node, f"reflection through type(): {shape!r}")
             chain, cursor = [], node
             while isinstance(cursor, ast.Attribute):
@@ -234,7 +286,10 @@ def check_tree(root) -> list:
             continue
         for exemption in entry.get("exemptions", []):
             shape = exemption.get("shape", "")
-            if set(exemption) != {"shape", "reason"} or not exemption["reason"] \
+            if set(exemption) != {"shape", "reason", "scope", "count"} or not exemption["reason"] \
+                    or type(exemption.get("count")) is not int \
+                    or exemption.get("count", 0) < 1 \
+                    or not isinstance(exemption.get("scope"), str) \
                     or "*" in shape or not any(c in shape for c in "([."):
                 problems.append(f"{path}: broad exemption {shape!r}")
         for approved in entry.get("imports", []):

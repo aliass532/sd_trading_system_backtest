@@ -83,3 +83,17 @@ def test_sg09_ci_same_entry_no_dispatch():
 def test_sg10_legacy_retained():
     assert (ROOT / "scripts/batch0_clean_chain.py").is_file()
     assert "advisory" in (ROOT / "scripts/legacy_migration.md").read_text()
+
+
+@pytest.mark.parametrize("bad", [
+    "\njson.loads = lambda s: {}\n",
+    "\ndel json.loads\n",
+    "\ndef _p(module):\n    module.loads = lambda s: {}\n",
+    "\nx = __loader__\n",
+    "\nx = __spec__\n",
+    "\ndef _p(d):\n    return d.now()\n",
+])
+def test_sg_r2_driver_capability_surface_red(bad):
+    source = (ROOT / DRIVER).read_text() + bad
+    assert gate.check_source(source, path=DRIVER,
+                             entry=REGISTRY["files"][DRIVER]), bad
