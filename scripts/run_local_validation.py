@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import platform
+import re
 import sqlite3
 import subprocess
 import sys
@@ -42,14 +43,59 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Environment keys that would silently change source, clock, cost or exit
-# behaviour. Presence (even empty-looking overrides are recorded by name)
-# aborts the run; values are never read into any artifact.
-FORBIDDEN_ENV_EXACT = {
-    "TIMESCALE_DSN", "MARKET_DSN", "MARKET_DB_DIRECT", "MARKET_DB_STRICT",
-    "MARKET_DATA_DIR", "MARKET_TS_OFFSET_HOURS", "SD_CORE_ROOT", "BT_OUT_DIR",
+# Environment allowlist, deliberately NOT a denylist of core switches.
+# A denylist can only name switches someone remembered to list, and naming
+# them here would also copy core-repo detail into this repo. Instead every
+# key that is not a generic operating-system / shell / locale / Python /
+# CI-runner key aborts the run, whatever it is called and even when its
+# value is empty: switches the core reads today, switches added later,
+# names built at runtime (per-symbol suffixes and the like), names held in
+# registries, data-source and clock overrides, and interpreter redirection
+# (PYTHONPATH, PYTHONHOME, PYTHONSTARTUP, TZ, ...) are all refused by the
+# same rule, with no core key named anywhere in this repo. Values are never
+# read into any artifact; only allowlisted key names are recorded.
+#
+# Allowed surface: a clean local environment (``env -i`` plus PATH/HOME and
+# friends) and the common GitHub Actions Ubuntu runner environment -- the
+# GITHUB_/RUNNER_/ACTIONS_ platform namespaces, runner-image toolchain
+# homes, and setup-python's additions. The cloud workflow additionally
+# invokes this driver under ``env -i`` with an explicit minimal set, so an
+# unlisted future runner-image key fails closed here rather than silently
+# widening the surface; widening this list is a reviewed change.
+ALLOWED_ENV_EXACT = {
+    # OS / shell / session
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "SHLVL",
+    "_", "TERM", "COLORTERM", "HOSTNAME", "TMPDIR", "DISPLAY", "LANG",
+    "LANGUAGE", "LS_COLORS", "EDITOR", "VISUAL", "LESS", "MANPATH",
+    "INFOPATH", "HOSTTYPE", "OSTYPE", "MACHTYPE", "DBUS_SESSION_BUS_ADDRESS",
+    "DEBIAN_FRONTEND", "ACCEPT_EULA", "ImageOS", "ImageVersion",
+    "AGENT_TOOLSDIRECTORY", "DEPLOYMENT_BASEPATH", "PERFLOG_LOCATION_SETTING",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS", "LD_LIBRARY_PATH", "PKG_CONFIG_PATH",
+    # Python (runtime only; no import redirection, no hash-seed pinning)
+    "VIRTUAL_ENV", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE",
+    "PYTHONUNBUFFERED", "pythonLocation", "Python_ROOT_DIR",
+    "Python2_ROOT_DIR", "Python3_ROOT_DIR", "CONDA",
+    # CI marker and runner-image toolchain homes (generic, read by no core code)
+    "CI", "AZURE_EXTENSION_DIR", "CHROMEWEBDRIVER", "CHROME_BIN",
+    "EDGEWEBDRIVER", "GECKOWEBDRIVER", "SELENIUM_JAR_PATH", "GRADLE_HOME",
+    "M2_HOME", "MAVEN_OPTS", "ANT_HOME", "LEIN_HOME", "LEIN_JAR", "NVM_DIR",
+    "VCPKG_INSTALLATION_ROOT", "SWIFT_PATH", "PHPROOT", "JULIA_DEPOT_PATH",
+    "GOPATH", "GOROOT", "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME",
+    "POWERSHELL_DISTRIBUTION_CHANNEL", "MSDEPLOY_PATH", "DOTNET_ROOT",
 }
-FORBIDDEN_ENV_PREFIXES = ("BT_", "ZONE_TP_")
+# Platform namespaces only. No core switch lives under any of these (proved
+# by re-enumerating the core tree's env readers at the pinned commit; see
+# the guard report), and a core switch cannot appear under them without
+# being named like a CI/toolchain variable.
+ALLOWED_ENV_PREFIXES = (
+    "LC_", "XDG_", "GITHUB_", "RUNNER_", "ACTIONS_", "ANDROID_", "DOTNET_",
+    "HOMEBREW_", "PIPX_", "CONDA_", "JAVA_HOME_", "GOROOT_", "BOOST_ROOT_",
+)
+_CREDENTIAL_LIKE = re.compile(
+    r"TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|COOKIE|DSN|"
+    r"API_?KEY|PRIVATE|WEBHOOK", re.IGNORECASE)
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 ADAPTER_DECLARATION = {
     "time": "time_wall label carried unshifted; broker wall clock, NOT UTC. "
@@ -70,8 +116,29 @@ class GuardError(RuntimeError):
 
 
 def forbidden_env_present(env) -> list[str]:
+    """Every present key outside the platform allowlist (names only).
+
+    Presence is what counts: an empty value is still an override someone
+    set, so ``KEY=`` is refused exactly like ``KEY=1``.
+    """
     return sorted(k for k in env
-                  if k in FORBIDDEN_ENV_EXACT or k.startswith(FORBIDDEN_ENV_PREFIXES))
+                  if k not in ALLOWED_ENV_EXACT
+                  and not k.startswith(ALLOWED_ENV_PREFIXES))
+
+
+def env_snapshot(env) -> dict:
+    """Safe artifact record: allowlisted key names, never any value.
+
+    Credential-like allowlisted names (the CI runtime token family) are
+    counted, not named, so the artifact carries no credential shape at all.
+    """
+    bad = set(forbidden_env_present(env))
+    allowed = sorted(k for k in env if k not in bad)
+    named = [k for k in allowed if not _CREDENTIAL_LIKE.search(k)]
+    return {"allowlisted_keys_present": named,
+            "credential_like_allowlisted_keys_present_count":
+                len(allowed) - len(named),
+            "forbidden_env_present": []}
 
 
 def sha256_file(path: Path) -> str:
@@ -103,20 +170,59 @@ def check_guards(core: Path, expect_sha: str, env) -> dict:
     """G0 guards. Refuse or pass only -- never repair, fall back or guess."""
     bad = forbidden_env_present(env)
     if bad:
-        raise GuardError(f"forbidden environment keys present (names only): {bad}")
-    if env.get("PYTHONPATH"):
-        raise GuardError("PYTHONPATH is set; import roots must be exactly the declared ones")
+        raise GuardError("environment keys outside the platform allowlist "
+                         f"present (names only): {bad}")
+    # A pin that accepts a prefix (or the empty string) pins nothing: the
+    # expected core commit must be one full lowercase SHA, checked before
+    # the tree is even looked at, and then equal to HEAD exactly.
+    if not _FULL_SHA.fullmatch(expect_sha or ""):
+        raise GuardError("--expect-core-sha must be a full 40-character "
+                         "lowercase hex commit SHA")
     for rel in ("sd_trading_system/__init__.py", "research/clean_model", "config.yaml", ".git"):
         if not (core / rel).exists():
-            raise GuardError(f"core root missing {rel}: {core}")
+            raise GuardError(f"core root missing {rel}")
     core_state, self_state = repo_state(core), repo_state(ROOT)
-    if not core_state["head"].startswith(expect_sha) and expect_sha != core_state["head"]:
+    if expect_sha != core_state["head"]:
         raise GuardError(f"core HEAD {core_state['head']} != expected {expect_sha}")
     if core_state["porcelain"] or self_state["porcelain"]:
         raise GuardError("working tree not clean (core or driver repo)")
     if (ROOT / "core").exists() or (ROOT / "backtest").exists():
         raise GuardError("core/ snapshot or renamed backtest/ package present; zero-copy only")
-    return {"core": core_state, "driver_repo": self_state}
+    return {"core": core_state, "driver_repo": self_state,
+            "env": env_snapshot(env)}
+
+
+def artifact_repo_state(state: dict) -> dict:
+    """Hashes/counts only: no absolute path, no porcelain file names."""
+    return {"head": state["head"], "branch": state["branch"],
+            "clean": not state["porcelain"]}
+
+
+# Arguments whose values are filesystem locations. The artifact records
+# that they were declared, never where they pointed.
+_PATH_FLAGS = {"--core-root": "<core-root>", "--data-root": "<data-root>",
+               "--json-manifest": "<json-manifest>", "--out-dir": "<out-dir>"}
+
+
+def artifact_argv(argv) -> list[str]:
+    out, skip = [], None
+    for i, arg in enumerate(argv):
+        if i == 0:
+            out.append(Path(arg).name)
+        elif skip is not None:
+            out.append(skip)
+            skip = None
+        elif arg in _PATH_FLAGS:
+            out.append(arg)
+            skip = _PATH_FLAGS[arg]
+        elif "=" in arg and arg.split("=", 1)[0] in _PATH_FLAGS:
+            flag = arg.split("=", 1)[0]
+            out.append(f"{flag}={_PATH_FLAGS[flag]}")
+        elif Path(arg).is_absolute():
+            out.append("<path>")
+        else:
+            out.append(arg)
+    return out
 
 
 def config_hashes(core: Path) -> dict:
@@ -190,7 +296,11 @@ def shadow_ledger_counts(bt) -> dict:
                 "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
             cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
             rows = con.execute(f"SELECT * FROM {table}").fetchall()
-            entry = {"rows": len(rows), "columns": cols,
+            # Hashes/counts only: the ledger schema itself (column names)
+            # is core detail and never lands in a shareable artifact; its
+            # count and hash still pin exactly which schema produced this.
+            entry = {"rows": len(rows), "column_count": len(cols),
+                     "columns_sha256": canonical_sha256(cols),
                      "rows_sha256": canonical_sha256(sorted(map(str, rows)))}
             if "status" in cols:
                 entry["by_status"] = dict(con.execute(
@@ -222,6 +332,26 @@ def mechanism_counts(bt, symbol: str) -> dict:
         "shadow_ledger": shadow_ledger_counts(bt),
         "m1_bars_seen_by_engine": getattr(bt, "m1_bars", None),
     }
+
+
+def write_result(out_dir: Path, result: dict) -> Path:
+    """The only path to a success artifact, gated.
+
+    A run whose shadow path failed to assemble is a failed batch, not a
+    result with a warning in it: it raises here, before the output
+    directory is created, so no ``result.json`` exists to be mistaken for
+    a completed run. Probe mode assembles no engine and has no such gate.
+    """
+    if result.get("mode") == "run":
+        counts = result.get("counts") or {}
+        if counts.get("shadow_path_ok") is not True:
+            raise GuardError("shadow_path_ok is not True; assembly failed, "
+                             "whole batch FAIL, no success artifact")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / "result.json"
+    out_file.write_text(json.dumps(result, ensure_ascii=False, indent=2,
+                                   default=str), encoding="utf-8")
+    return out_file
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -293,24 +423,32 @@ def main() -> int:
 
     result = {
         "kind": "mechanism_only_local_validation",
-        "label": args.label, "mode": args.mode, "symbol": args.symbol,
+        "label": (Path(args.label).name if Path(args.label).is_absolute()
+                  else args.label),
+        "mode": args.mode, "symbol": args.symbol,
         "window_wall_half_open": [args.start_wall, args.end_wall],
         "decision_tf": "M15", "match_frame": "M1", "htf_inputs": ["H1", "H4"],
         "assembly": "engine/detector own defaults; core config unmodified; "
                     "no warmup beyond the declared window; no cost/exit arms",
         "money_net_r_edge": "INVALID for this stack and deliberately not produced",
-        "repos": state, "cwd": str(core),
-        "argv": sys.argv, "python": sys.version, "platform": platform.platform(),
+        # Hashes/counts only: locations are declared by role, never by
+        # absolute path, and the environment by allowlisted names only.
+        "repos": {"core": artifact_repo_state(state["core"]),
+                  "driver_repo": artifact_repo_state(state["driver_repo"])},
+        "cwd": "<core-root>",
+        "argv": artifact_argv(sys.argv),
+        "python": sys.version, "platform": platform.platform(),
         "generated_at_host_utc": datetime.now(timezone.utc).isoformat(),
-        "forbidden_env_present": [], "pythonpath_set": False,
+        "env": state["env"], "forbidden_env_present": [],
+        "pythonpath_set": False,
         "engine": {"module": DualTrackBacktester.__module__,
                    "file": str(engine_file.relative_to(core)),
                    "sha256": sha256_file(engine_file),
                    "equals_pinned_commit_blob": True},
         "config": config_hashes(core),
-        "data": {"source": args.source, "root": str(Path(args.data_root).resolve()),
+        "data": {"source": args.source, "root": "<data-root>",
                  "batch_id": args.batch_id,
-                 "json_manifest": str(Path(args.json_manifest).resolve()),
+                 "json_manifest": Path(args.json_manifest).name,
                  "json_manifest_sha256": args.json_manifest_sha256,
                  "scope": "production_five",
                  "adapter": ADAPTER_DECLARATION, "frames": data_info},
@@ -344,17 +482,15 @@ def main() -> int:
         result["validation_report_callable"] = callable(getattr(bt, "validation_report", None))
 
     post = {"core": repo_state(core), "driver_repo": repo_state(ROOT)}
-    result["repos_after"] = post
+    result["repos_after"] = {"core": artifact_repo_state(post["core"]),
+                             "driver_repo": artifact_repo_state(post["driver_repo"])}
     result["tree_drift_during_run"] = bool(
         post["core"]["porcelain"] or post["driver_repo"]["porcelain"]
         or post["core"]["head"] != state["core"]["head"])
     result["loaded_core_modules"] = loaded_core_modules(core)
     result["total_seconds"] = round(time.monotonic() - t0, 3)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_file = out_dir / "result.json"
-    out_file.write_text(json.dumps(result, ensure_ascii=False, indent=2, default=str),
-                        encoding="utf-8")
-    print(json.dumps({"out": str(out_file), "label": args.label,
+    out_file = write_result(out_dir, result)  # shadow gate lives here
+    print(json.dumps({"out": out_file.name, "label": result["label"],
                       "rows": {k: v["rows_in_window"] for k, v in data_info.items()},
                       "counts": result.get("counts"),
                       "engine_seconds": result.get("engine_seconds"),

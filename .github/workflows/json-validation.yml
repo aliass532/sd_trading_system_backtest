@@ -62,13 +62,24 @@ jobs:
           echo "$JSON_MANIFEST_SHA256  data/json_batch_manifest.json" | sha256sum -c -
           test -z "$(find data -name '*.parquet' -print -quit)"
       # Symbol/window come from the ruled SAMPLE_DECLARATION in the enabling
-      # commit, not from dispatch inputs. The driver re-hashes every window,
-      # refuses forbidden env, and writes provenance (hashes/counts only,
-      # no bars, no configuration values) into the result artifact.
+      # commit, not from dispatch inputs. The driver re-hashes every window
+      # and writes provenance (hashes/counts only, no bars, no configuration
+      # values, no ledger column names, no absolute paths) into the result
+      # artifact. Its environment guard is a platform allowlist (any key
+      # outside it aborts), so the driver is invoked under env -i with an
+      # explicit minimal set: this workflow's own pins and whatever the
+      # runner image happens to export never reach the core process, and a
+      # future runner-image key cannot silently widen the surface. Shell
+      # expansions below happen before env -i, so paths still resolve.
       - name: Run JSON validation driver
         run: |
           echo "::error::sample arguments are set by the enabling reviewed commit"
           exit 1
+          env -i PATH="$PATH" HOME="$HOME" LANG="C.UTF-8" \
+            LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" CI="true" \
+            GITHUB_ACTIONS="true" GITHUB_SHA="$GITHUB_SHA" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" RUNNER_OS="$RUNNER_OS" \
+            RUNNER_ARCH="$RUNNER_ARCH" \
           python scripts/run_local_validation.py --source json \
             --core-root "$RUNNER_TEMP/core" --expect-core-sha "$CORE_SHA" \
             --data-root "$GITHUB_WORKSPACE/data" --batch-id "$BATCH_ID" \

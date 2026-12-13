@@ -3,7 +3,10 @@
 Strategy-agnostic: fake bars only, no core-repo imports, no strategy values.
 """
 import importlib.util
+import json
+import sqlite3
 import sys
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -59,7 +62,7 @@ class GuardTests(unittest.TestCase):
 
     def test_guard_rejects_missing_core_root(self):
         with self.assertRaises(drv.GuardError):
-            drv.check_guards(Path("/nonexistent"), "abc", {})
+            drv.check_guards(Path("/nonexistent"), "a" * 40, {})
 
     def test_canonical_hash_is_key_order_independent(self):
         self.assertEqual(drv.canonical_sha256({"a": 1, "b": [2]}),
@@ -128,3 +131,148 @@ class JsonSourceTests(unittest.TestCase):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
         self.assertIn("冻结", readme)
         self.assertIn("--source json", readme)
+
+
+class EnvAllowlistTests(unittest.TestCase):
+    """Unknown keys are refused by rule, not by remembering their names.
+
+    Key names here are invented on purpose: this repo names no core switch.
+    """
+
+    def test_any_unlisted_key_is_refused_even_empty(self):
+        for key in ("UNLISTED_SWITCH", "SOME_CLOCK_OFFSET_HOURS",
+                    "EXAMPLE_ROUTE_MODE", "EXAMPLE_GATE_ENFORCE",
+                    "EXAMPLE_REQUIRE_X_FAKE",  # runtime-built suffix shape
+                    "TZ", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
+                    "PYTHONHASHSEED", "BATCH_ID", "CORE_SHA", "HTTP_PROXY",
+                    "OMP_NUM_THREADS"):
+            self.assertEqual(drv.forbidden_env_present({"PATH": "x", key: ""}),
+                             [key], key)
+            self.assertEqual(drv.forbidden_env_present({"PATH": "x", key: "1"}),
+                             [key], key)
+
+    def test_clean_local_and_common_runner_env_pass(self):
+        env = {k: "x" for k in (
+            "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "SHLVL", "_",
+            "TERM", "LANG", "LC_ALL", "HOSTNAME", "TMPDIR", "VIRTUAL_ENV",
+            "CI", "GITHUB_ACTIONS", "GITHUB_SHA", "GITHUB_WORKSPACE",
+            "GITHUB_RUN_ID", "GITHUB_REF", "GITHUB_REPOSITORY",
+            "GITHUB_EVENT_NAME", "GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH",
+            "RUNNER_OS", "RUNNER_ARCH", "RUNNER_TEMP", "RUNNER_TOOL_CACHE",
+            "RUNNER_NAME", "RUNNER_ENVIRONMENT", "ACTIONS_RUNTIME_URL",
+            "ACTIONS_CACHE_URL", "ImageOS", "ImageVersion",
+            "AGENT_TOOLSDIRECTORY", "ANDROID_HOME", "JAVA_HOME",
+            "JAVA_HOME_17_X64", "GOROOT_1_22_X64", "DOTNET_ROOT", "NVM_DIR",
+            "CONDA", "PIPX_HOME", "XDG_CONFIG_HOME", "DEBIAN_FRONTEND",
+            "pythonLocation", "Python_ROOT_DIR", "LD_LIBRARY_PATH",
+            "PKG_CONFIG_PATH", "SSL_CERT_FILE")}
+        self.assertEqual(drv.forbidden_env_present(env), [])
+
+    def test_snapshot_records_names_only_and_counts_credential_like(self):
+        snap = drv.env_snapshot({"PATH": "/secret/place", "HOME": "/h",
+                                 "ACTIONS_RUNTIME_TOKEN": "hidden-value"})
+        self.assertEqual(snap["allowlisted_keys_present"], ["HOME", "PATH"])
+        self.assertEqual(
+            snap["credential_like_allowlisted_keys_present_count"], 1)
+        self.assertNotIn("hidden-value", json.dumps(snap))
+        self.assertNotIn("TOKEN", json.dumps(snap))
+        self.assertNotIn("/secret/place", json.dumps(snap))
+
+    def test_guard_refuses_unlisted_env_before_looking_at_the_tree(self):
+        with self.assertRaises(drv.GuardError):
+            drv.check_guards(Path("/nonexistent"), "a" * 40,
+                             {"UNLISTED_SWITCH": "off"})
+
+
+class CoreShaPinTests(unittest.TestCase):
+    HEAD = "0123456789abcdef0123456789abcdef01234567"
+
+    def _core(self, tmp):
+        core = Path(tmp)
+        (core / "sd_trading_system").mkdir()
+        (core / "sd_trading_system" / "__init__.py").write_text("")
+        (core / "research" / "clean_model").mkdir(parents=True)
+        (core / "config.yaml").write_text("")
+        (core / ".git").mkdir()
+        return core
+
+    def _patched(self, fn):
+        orig = drv.repo_state
+        drv.repo_state = lambda repo: {"path": str(repo), "head": self.HEAD,
+                                       "branch": "b", "porcelain": ""}
+        try:
+            return fn()
+        finally:
+            drv.repo_state = orig
+
+    def test_only_the_full_lowercase_sha_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            core = self._core(tmp)
+            bad = ("", "0", self.HEAD[:39], self.HEAD + "0",
+                   self.HEAD.upper(), "g" * 40, " " + self.HEAD,
+                   self.HEAD + "\n", "f" * 40)  # last: well-formed, wrong
+            for sha in bad:
+                with self.assertRaises(drv.GuardError, msg=repr(sha)):
+                    self._patched(lambda s=sha: drv.check_guards(core, s, {}))
+            state = self._patched(lambda: drv.check_guards(core, self.HEAD, {}))
+            self.assertEqual(state["core"]["head"], self.HEAD)
+
+
+class ShadowGateTests(unittest.TestCase):
+    def test_shadow_failure_writes_no_success_artifact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for counts in ({"shadow_path_ok": False}, {}, None):
+                out = Path(tmp) / "run"
+                with self.assertRaises(drv.GuardError):
+                    drv.write_result(out, {"mode": "run", "counts": counts})
+                self.assertFalse((out / "result.json").exists())
+                self.assertFalse(out.exists())
+
+    def test_shadow_ok_and_probe_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = drv.write_result(Path(tmp) / "r",
+                                 {"mode": "run",
+                                  "counts": {"shadow_path_ok": True}})
+            self.assertTrue(f.is_file())
+            f = drv.write_result(Path(tmp) / "p", {"mode": "probe"})
+            self.assertTrue(f.is_file())
+
+
+class ArtifactShapeTests(unittest.TestCase):
+    def test_argv_and_repo_state_carry_no_absolute_paths(self):
+        argv = drv.artifact_argv([
+            "/somewhere/scripts/run_local_validation.py", "--source", "json",
+            "--core-root", "/private/core", "--data-root=/private/data",
+            "--json-manifest", "/private/m.json", "--out-dir", "/private/out",
+            "--symbol", "FAKE", "--expect-core-sha", "a" * 40,
+            "--label", "/private/label"])
+        self.assertNotIn("/private", json.dumps(argv))
+        self.assertNotIn("/somewhere", json.dumps(argv))
+        self.assertEqual(argv[0], "run_local_validation.py")
+        self.assertIn("FAKE", argv)
+        self.assertIn("a" * 40, argv)
+        state = drv.artifact_repo_state(
+            {"path": "/private/core", "head": "a" * 40, "branch": "b",
+             "porcelain": " M secret_name.py"})
+        self.assertEqual(state, {"head": "a" * 40, "branch": "b",
+                                 "clean": False})
+
+    def test_ledger_schema_is_hashed_not_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "ledger.db"
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE t (alpha_col TEXT, beta_col TEXT, "
+                        "status TEXT)")
+            con.execute("INSERT INTO t VALUES ('1', '2', 'OPEN')")
+            con.commit()
+            con.close()
+            counts = drv.shadow_ledger_counts(
+                SimpleNamespace(_shadow_db=str(db)))
+            blob = json.dumps(counts)
+            self.assertNotIn("alpha_col", blob)
+            self.assertNotIn("beta_col", blob)
+            entry = counts["tables"]["t"]
+            self.assertEqual(entry["column_count"], 3)
+            self.assertEqual(len(entry["columns_sha256"]), 64)
+            self.assertEqual(entry["rows"], 1)
+            self.assertEqual(entry["by_status"], {"OPEN": 1})
