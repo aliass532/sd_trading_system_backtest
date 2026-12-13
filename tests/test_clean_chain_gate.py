@@ -120,3 +120,32 @@ def test_sg_r3_real_instance_mutation_stays_green():
         "\nclass _L:\n    def m(self, v):\n        self.name = v\n")
     assert gate.check_source(source, path=DRIVER,
                              entry=REGISTRY["files"][DRIVER]) == []
+
+
+@pytest.mark.parametrize("bad", [
+    # the R3 holes, verbatim shapes
+    "\nclass _L:\n    def mkdir(self):\n        self.read_bytes = 1\n"
+    "class _M(_L):\n    pass\n_M.mkdir(Path)\n",
+    "\nclass _L:\n    def mkdir(self):\n        self.read_bytes = 1\n"
+    "class _M(_L):\n    pass\nclass _N(_M):\n    pass\n_N.mkdir(Path)\n",
+    "\ndef property(f):\n    return f\nclass _L:\n    @property\n"
+    "    def mkdir(self):\n        self.read_bytes = 1\n_L.mkdir(Path)\n",
+    "\nproperty = lambda f: f\nclass _L:\n    @property\n"
+    "    def mkdir(self):\n        self.read_bytes = 1\n_L.mkdir(Path)\n",
+    "\nclass _L:\n    property = lambda f: f\n    @property\n"
+    "    def mkdir(self):\n        self.read_bytes = 1\n",
+])
+def test_sg_r4_inherited_and_shadowed_decorator_red(bad):
+    assert gate.check_source((ROOT / DRIVER).read_text() + bad, path=DRIVER,
+                             entry=REGISTRY["files"][DRIVER]), bad
+
+
+def test_sg_r4_legitimate_inheritance_stays_green():
+    for good in (
+            "\nclass _L:\n    def mkdir(self):\n        self.name = 1\n"
+            "class _M(_L):\n    pass\n_M().mkdir()\n",
+            "\nclass _L:\n    @property\n    def mkdir(self):\n"
+            "        self.name = 1\n        return 1\n"):
+        assert gate.check_source((ROOT / DRIVER).read_text() + good,
+                                 path=DRIVER,
+                                 entry=REGISTRY["files"][DRIVER]) == [], good

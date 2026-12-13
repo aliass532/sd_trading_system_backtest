@@ -99,41 +99,126 @@ def _scopes(tree):
 
 
 def _own_instance(tree):
-    """SG-R3: which ``self.<attr>`` mutations are a real instance's.
+    """SG-R3/R4: which ``self.<attr>`` mutations are a real instance's.
 
     The name ``self`` proves nothing: a plain function can name a
     parameter ``self`` and be handed ``Path``, and a method can rebind
     ``self`` to an object handed to it.  A mutation is the instance's
     own only when it sits in a function defined directly in a class
     body whose first positional parameter is ``self`` with no default,
-    undecorated except ``property`` (a staticmethod/classmethod or a
-    local decorator does not bind an instance), and ``self`` is never
+    undecorated except the true builtin ``property`` (a staticmethod/
+    classmethod or a local decorator does not bind an instance, and
+    SG-R4: the decorator's identity is not its spelling either -- a
+    ``property`` bound anywhere in a scope visible to the class, by
+    definition, assignment, import, parameter or any other binding,
+    is a local decorator, not the builtin), and ``self`` is never
     rebound, deleted, shadowed or captured anywhere in that body --
     assignment, walrus, loop/with/except/match target, unpacking,
     nested parameter or definition, import alias, global/nonlocal.
     Nested closures keep the instance; a nested class is its own scope
     and is judged on its own methods.  Also returns each local class's
-    instance methods, so taking one unbound off the class (the other
-    ordinary way to hand it a foreign object) is refused.  This binds
-    the mutation syntax to a real method scope; it is not a sandbox
-    against dynamic function-object invocation (declared residual).
+    effective instance methods over the statically visible inheritance
+    chain (SG-R4: an inherited method taken unbound off a subclass or
+    grandchild hands it a foreign object just as surely; an override
+    by a true property/classmethod/staticmethod or a plain class
+    attribute is that class's own answer), so taking one unbound off
+    any class in the chain is refused.  This binds the mutation syntax
+    to a real method scope; it is not a sandbox against dynamic
+    function-object invocation or class aliases (declared residual).
     """
-    allowed, methods = set(), {}
-    for cls in ast.walk(tree):
-        if not isinstance(cls, ast.ClassDef):
-            continue
+
+    def bound(nodes):
+        """Names bound in these statements' own scope, plus the names
+        declared global/nonlocal there.  A nested definition binds its
+        name (its decorators/defaults/bases are evaluated here); its
+        body is another scope.  A walrus in a comprehension binds the
+        containing scope, the comprehension's targets do not."""
+        found, declared, stack = set(), set(), list(nodes)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+                found.add(node.name)
+                stack.extend(node.decorator_list)
+                if isinstance(node, ast.ClassDef):
+                    stack.extend(node.bases + node.keywords)
+                else:
+                    stack.extend(node.args.defaults)
+                    stack.extend(d for d in node.args.kw_defaults if d)
+                continue
+            if isinstance(node, ast.Lambda):
+                stack.extend(node.args.defaults)
+                stack.extend(d for d in node.args.kw_defaults if d)
+                continue
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp,
+                                 ast.GeneratorExp)):
+                found.update(sub.target.id for sub in ast.walk(node)
+                             if isinstance(sub, ast.NamedExpr)
+                             and isinstance(sub.target, ast.Name))
+                continue
+            if isinstance(node, ast.Name) \
+                    and isinstance(node.ctx, (ast.Store, ast.Del)):
+                found.add(node.id)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                found.add(node.name)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+                found.add(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                found.add(node.rest)
+            elif isinstance(node, ast.alias):
+                found.add(node.asname or node.name.split(".")[0])
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                declared.update(node.names)
+            stack.extend(ast.iter_child_nodes(node))
+        return found, declared
+
+    module, _ = bound(tree.body)
+    # A function that assigns a declared global binds the module name,
+    # whenever it is called; the builtin is gone for the whole file.
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names, declared = bound(fn.body)
+            module |= names & declared
+    classes = []          # (class, names visible to its body)
+
+    def visit(node, lexical):
+        if isinstance(node, ast.ClassDef):
+            # The class body sees the module, enclosing functions and
+            # itself -- never an enclosing class body.
+            classes.append((node, lexical | bound(node.body)[0]))
+            for child in node.body:
+                visit(child, lexical)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            params = node.args.posonlyargs + node.args.args \
+                + node.args.kwonlyargs
+            if node.args.vararg:
+                params.append(node.args.vararg)
+            if node.args.kwarg:
+                params.append(node.args.kwarg)
+            names, declared = bound(node.body)
+            lexical = lexical | {p.arg for p in params} | (names - declared)
+        for child in ast.iter_child_nodes(node):
+            visit(child, lexical)
+
+    visit(tree, module)
+    allowed, own, bases = set(), {}, {}
+    for cls, visible in classes:
+        # A plain class attribute overrides an inherited method.
+        surface = {name: False for name in bound(cls.body)[0]}
         for fn in cls.body:
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            decorated = [d.id for d in fn.decorator_list
-                         if isinstance(d, ast.Name)]
-            if not set(decorated) & {"staticmethod", "classmethod",
-                                     "property"}:
-                methods.setdefault(cls.name, set()).add(fn.name)
+            true_builtin = {d.id for d in fn.decorator_list
+                            if isinstance(d, ast.Name)
+                            and d.id in BUILTIN_DECORATORS
+                            and d.id not in visible}
+            surface[fn.name] = not true_builtin
             params = fn.args.posonlyargs + fn.args.args
             if not params or params[0].arg != "self" \
                     or len(fn.args.defaults) >= len(params) \
                     or any(not isinstance(d, ast.Name) or d.id != "property"
+                           or "property" in visible
                            for d in fn.decorator_list):
                 continue
             nodes, stack = [], list(fn.body)
@@ -173,8 +258,21 @@ def _own_instance(tree):
                 id(n) for n in nodes if isinstance(n, ast.Attribute)
                 and isinstance(n.ctx, (ast.Store, ast.Del))
                 and isinstance(n.value, ast.Name) and n.value.id == "self")
-    return allowed, methods
+        own.setdefault(cls.name, {}).update(surface)
+        bases.setdefault(cls.name, []).extend(
+            b.id for b in cls.bases if isinstance(b, ast.Name))
 
+    def effective(name, seen):
+        if name in seen or name not in own:
+            return {}
+        out = {}
+        for base in reversed(bases[name]):
+            out.update(effective(base, seen | {name}))
+        out.update(own[name])
+        return out
+
+    return allowed, {name: {m for m, instance in effective(name, set()).items()
+                            if instance} for name in own}
 
 def check_source(source, *, path, entry):
     problems = []
