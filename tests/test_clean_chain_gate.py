@@ -97,3 +97,26 @@ def test_sg_r2_driver_capability_surface_red(bad):
     source = (ROOT / DRIVER).read_text() + bad
     assert gate.check_source(source, path=DRIVER,
                              entry=REGISTRY["files"][DRIVER]), bad
+
+
+@pytest.mark.parametrize("bad", [
+    "\ndef _p(self):\n    self.read_bytes = lambda *a, **k: b'x'\n_p(Path)\n",
+    "\ndef _r(self):\n    del self.read_bytes\n_r(Path)\n",
+    "\nclass _L:\n    def m(self, o):\n        self = o\n"
+    "        self.read_bytes = lambda *a, **k: b'x'\n",
+    "\nclass _L:\n    @staticmethod\n    def m(self):\n"
+    "        self.read_bytes = 1\n",
+    "\nclass _L:\n    def read_bytes(self):\n        self.name = 1\n"
+    "_L.read_bytes(Path)\n",                # unbound off the class
+])
+def test_sg_r3_self_name_is_not_an_instance(bad):
+    source = (ROOT / DRIVER).read_text() + bad
+    assert gate.check_source(source, path=DRIVER,
+                             entry=REGISTRY["files"][DRIVER]), bad
+
+
+def test_sg_r3_real_instance_mutation_stays_green():
+    source = (ROOT / DRIVER).read_text() + (
+        "\nclass _L:\n    def m(self, v):\n        self.name = v\n")
+    assert gate.check_source(source, path=DRIVER,
+                             entry=REGISTRY["files"][DRIVER]) == []

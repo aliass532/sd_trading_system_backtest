@@ -98,6 +98,84 @@ def _scopes(tree):
     return scopes
 
 
+def _own_instance(tree):
+    """SG-R3: which ``self.<attr>`` mutations are a real instance's.
+
+    The name ``self`` proves nothing: a plain function can name a
+    parameter ``self`` and be handed ``Path``, and a method can rebind
+    ``self`` to an object handed to it.  A mutation is the instance's
+    own only when it sits in a function defined directly in a class
+    body whose first positional parameter is ``self`` with no default,
+    undecorated except ``property`` (a staticmethod/classmethod or a
+    local decorator does not bind an instance), and ``self`` is never
+    rebound, deleted, shadowed or captured anywhere in that body --
+    assignment, walrus, loop/with/except/match target, unpacking,
+    nested parameter or definition, import alias, global/nonlocal.
+    Nested closures keep the instance; a nested class is its own scope
+    and is judged on its own methods.  Also returns each local class's
+    instance methods, so taking one unbound off the class (the other
+    ordinary way to hand it a foreign object) is refused.  This binds
+    the mutation syntax to a real method scope; it is not a sandbox
+    against dynamic function-object invocation (declared residual).
+    """
+    allowed, methods = set(), {}
+    for cls in ast.walk(tree):
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        for fn in cls.body:
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            decorated = [d.id for d in fn.decorator_list
+                         if isinstance(d, ast.Name)]
+            if not set(decorated) & {"staticmethod", "classmethod",
+                                     "property"}:
+                methods.setdefault(cls.name, set()).add(fn.name)
+            params = fn.args.posonlyargs + fn.args.args
+            if not params or params[0].arg != "self" \
+                    or len(fn.args.defaults) >= len(params) \
+                    or any(not isinstance(d, ast.Name) or d.id != "property"
+                           for d in fn.decorator_list):
+                continue
+            nodes, stack = [], list(fn.body)
+            while stack:
+                node = stack.pop()
+                nodes.append(node)
+                if not isinstance(node, ast.ClassDef):
+                    stack.extend(ast.iter_child_nodes(node))
+            rebound = False
+            for node in nodes:
+                if isinstance(node, ast.Name) and node.id == "self" \
+                        and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    rebound = True
+                elif isinstance(node, ast.arg) and node.arg == "self":
+                    rebound = True
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                       ast.ClassDef)) and node.name == "self":
+                    rebound = True
+                elif isinstance(node, ast.ExceptHandler) \
+                        and node.name == "self":
+                    rebound = True
+                elif isinstance(node, (ast.Global, ast.Nonlocal)) \
+                        and "self" in node.names:
+                    rebound = True
+                elif isinstance(node, (ast.MatchAs, ast.MatchStar)) \
+                        and node.name == "self":
+                    rebound = True
+                elif isinstance(node, ast.MatchMapping) \
+                        and node.rest == "self":
+                    rebound = True
+                elif isinstance(node, ast.alias) and (
+                        node.asname or node.name.split(".")[0]) == "self":
+                    rebound = True
+            if rebound:
+                continue
+            allowed.update(
+                id(n) for n in nodes if isinstance(n, ast.Attribute)
+                and isinstance(n.ctx, (ast.Store, ast.Del))
+                and isinstance(n.value, ast.Name) and n.value.id == "self")
+    return allowed, methods
+
+
 def check_source(source, *, path, entry):
     problems = []
 
@@ -138,6 +216,7 @@ def check_source(source, *, path, entry):
                 if not found["module"].startswith(("research", "tools")):
                     external_symbols[binding] = (found["module"], symbol)
     bindings = set(modules) | set(symbols)
+    own_mutations, instance_methods = _own_instance(tree)
     local_classes = {n.name for n in ast.walk(tree)
                       if isinstance(n, ast.ClassDef)}
     local_functions = {n.name for n in ast.walk(tree)
@@ -216,14 +295,21 @@ def check_source(source, *, path, entry):
                            "effect reached through an instance, a stored "
                            "type() or any other receiver is still outside "
                            "the surface; new attributes are a registry diff)")
-            if isinstance(node.ctx, (ast.Store, ast.Del)) and not (
-                    isinstance(node.value, ast.Name)
-                    and node.value.id == "self") \
+            if isinstance(node.ctx, (ast.Store, ast.Del)) \
+                    and id(node) not in own_mutations \
                     and shape not in entry.get("mutations", []):
-                flag(node, f"attribute mutation {shape!r} refused: managed "
-                           "code mutates only its own instance (self.<attr>) "
-                           "or a registered mutation, never an approved "
-                           "module/symbol or an object handed to it")
+                flag(node, f"attribute mutation {shape!r} refused: only a "
+                           "real method's unrebound self (first parameter, "
+                           "class body, never rebound/shadowed) or a "
+                           "registered mutation may be mutated, never an "
+                           "approved module/symbol or an object handed in "
+                           "under the name self")
+            if isinstance(node.ctx, ast.Load) \
+                    and isinstance(node.value, ast.Name) \
+                    and node.attr in instance_methods.get(node.value.id, ()):
+                flag(node, f"unbound instance method {shape!r} refused: "
+                           "call it on an instance, not off the class with "
+                           "a foreign object as self")
             if node.attr.startswith("__") and id(node) not in exempt_ids:
                 flag(node, f"dunder access {shape!r} (exact exemption required)")
             if isinstance(node.value, ast.Call) \
