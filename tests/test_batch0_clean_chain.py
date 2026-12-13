@@ -1,0 +1,122 @@
+"""Batch 0 driver side: BT0-01 freeze gate, BT0-02 passthrough, BT0-04 IO.
+
+Strategy-agnostic fixtures only: no core imports, no strategy values, no
+bars.  Ledger rows here are chain fixtures; their meaning is the core
+repo's and is tested there.
+"""
+import hashlib
+import importlib.util
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+_SPEC = importlib.util.spec_from_file_location(
+    "batch0_clean_chain", ROOT / "scripts" / "batch0_clean_chain.py")
+b0 = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = b0
+_SPEC.loader.exec_module(b0)
+
+
+def _row(previous, label):
+    row = {"fixture_label": label, "previous_record_sha256": previous}
+    row["record_sha256"] = hashlib.sha256(json.dumps(
+        row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
+    return row
+
+
+class FreezeGateTests(unittest.TestCase):
+    def test_bt0_01_current_tree_classified_and_new_chain_clean(self):
+        self.assertEqual(b0.check_freeze_gate(), [])
+
+    def test_bt0_01_injected_old_stack_imports_are_red(self):
+        for source in (
+                "from sd_trading_system.testing.dual_track_backtester import X",
+                "from sd_trading_system.testing import replay_feed",
+                "from scripts.ops import tp_replay",
+                "from sd_trading_system.data_pipeline import market_store as ms",
+                "from backtest.engine import X",
+                "import run_local_validation",
+                "import run_backtest",
+                "import importlib",
+                "__import__('tp_replay')",
+                "x = 'sd_trading_system.testing.dual_track_backtester'",
+                "from sd_trading_system.testing import *",
+        ):
+            self.assertTrue(b0.check_new_chain_source(source, filename="probe.py"),
+                            source)
+        self.assertEqual(b0.check_new_chain_source(
+            "import json\nx = 1\n", filename="probe.py"), [])
+
+    def test_bt0_01_unclassified_missing_and_unmarked_are_red(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(ROOT / "scripts", root / "scripts",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            (root / "scripts" / "surprise.py").write_text("x = 1\n")
+            self.assertTrue(any("unclassified" in p
+                                for p in b0.check_freeze_gate(root)))
+            (root / "scripts" / "surprise.py").unlink()
+            (root / "scripts" / "run_backtest.py").unlink()
+            self.assertTrue(any("frozen is not deleted" in p
+                                for p in b0.check_freeze_gate(root)))
+            shutil.copy(ROOT / "scripts" / "run_backtest.py",
+                        root / "scripts" / "run_backtest.py")
+            probe = root / "scripts" / "run_local_validation.py"
+            probe.write_text(probe.read_text().replace(
+                "mechanism_only_local_validation", "something_else"))
+            self.assertTrue(any("isolation marker" in p
+                                for p in b0.check_freeze_gate(root)))
+
+
+class PassthroughAndLedgerTests(unittest.TestCase):
+    def test_bt0_02_declaration_passthrough_verifies_hash_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "declaration.json"
+            path.write_text('{"fixture": true}\n')
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            ref = b0.declaration_ref(path, digest)
+            self.assertEqual(ref, {"declaration_file": "declaration.json",
+                                   "declaration_sha256": digest})
+            self.assertNotIn(tmp, json.dumps(ref))
+            for bad in ("0" * 64, digest[:12], "", digest.upper()):
+                with self.assertRaises(b0.CleanChainError):
+                    b0.declaration_ref(path, bad)
+
+    def test_bt0_04_ledger_lands_separately_and_result_hash_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            result = out / "result.json"
+            result.write_text('{"kind": "fixture guard artifact"}\n')
+            before = hashlib.sha256(result.read_bytes()).hexdigest()
+            ledger = out / "run_ledger.jsonl"
+            first = _row(None, "one")
+            self.assertEqual(b0.append_ledger_row(ledger, first)["rows"], 1)
+            second = _row(first["record_sha256"], "two")
+            self.assertEqual(b0.append_ledger_row(ledger, second)["rows"], 2)
+            self.assertEqual(hashlib.sha256(result.read_bytes()).hexdigest(), before)
+            with self.assertRaises(b0.CleanChainError):
+                b0.append_ledger_row(result, _row(second["record_sha256"], "x"))
+
+    def test_bt0_04_broken_chain_and_edited_row_are_red(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "run_ledger.jsonl"
+            first = _row(None, "one")
+            b0.append_ledger_row(ledger, first)
+            with self.assertRaises(b0.CleanChainError):   # does not chain on
+                b0.append_ledger_row(ledger, _row(None, "fork"))
+            edited = _row(first["record_sha256"], "two")
+            edited["fixture_label"] = "rewritten"
+            with self.assertRaises(b0.CleanChainError):
+                b0.append_ledger_row(ledger, edited)
+            with self.assertRaises(b0.CleanChainError):
+                b0.append_ledger_row(ledger, {"fixture_label": "no chain"})
+            self.assertEqual(len(ledger.read_text().splitlines()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
