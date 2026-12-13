@@ -271,5 +271,30 @@ class PassthroughAndLedgerTests(unittest.TestCase):
                 source, filename="scripts/newchain.py"), [], source)
 
 
+    def test_bt0_01_r6_typed_bindings_are_red(self):
+        for source in (
+                "import os\nd = os.__dict__\nd.get('system')(cmd)\n",
+                "import os\nd = os.__dict__\nd['system'](cmd)\n",
+                "import os\ng = os.__dict__.get\ng('system')(cmd)\n",
+                "import os\nga = object.__getattribute__\nga(os, 'system')(cmd)\n",
+                "import os\ng = dict.get\ng(os.__dict__, 'system')(cmd)\n",
+                "e = eval\ne(x)\n",
+                "i = __import__\ni('os')\n",
+                "import os\nmatch os:\n case o:\n  o.system(cmd)\n",
+                "import os\nclass C:\n o = os\nC.o.system(cmd)\n",
+                "import os\nclass C: pass\nc = C()\nc.o = os\nc.o.system(cmd)\n",
+                "import os\ndef f(d=os.__dict__):\n return d.get('system')\n",
+                "from operator import itemgetter\nimport os\n"
+                "f = itemgetter('system')\nf(os.__dict__)(cmd)\n",
+        ):
+            self.assertTrue(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), source)
+        for source in ("d = {'window': 1}\ne = d\nx = e.get('window')\n",
+                       "import os\nx = os.path.join(a, b)\n",
+                       "e = len\nx = e(v)\n"):
+            self.assertEqual(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), [], source)
+
+
 if __name__ == "__main__":
     unittest.main()
