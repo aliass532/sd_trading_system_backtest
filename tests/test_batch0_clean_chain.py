@@ -324,5 +324,32 @@ class PassthroughAndLedgerTests(unittest.TestCase):
                 source, filename="scripts/newchain.py"), [], source)
 
 
+    def test_bt0_01_r8_one_normaliser_per_kind_is_red(self):
+        for source in (
+                "import os\no,x=(t:=(os,1))\no.system(cmd)\n",
+                "import os\no,x=(os,1) if f else (os,2)\no.system(cmd)\n",
+                "import os\no,x=(os,)+(1,)\no.system(cmd)\n",
+                "import os\nmatch (t:=(os,1)):\n case (o,_):\n  o.system(cmd)\n",
+                "import os\nfrom contextlib import nullcontext as nc\n"
+                "with nc(os) as o:\n o.system(cmd)\n",
+                "import os\nr=reversed\nfor o in r((os,)):\n o.system(cmd)\n",
+                "import os\nc.__dict__ |= {'o':os}\nc.o.system(cmd)\n",
+                "import os\nc.__dict__={'o':os}\nc.o.system(cmd)\n",
+                "import os\nfrom operator import methodcaller\n"
+                "methodcaller('get','system')(os.__dict__)(cmd)\n",
+                "import os\nfrom collections import UserDict\n"
+                "UserDict.get(os.__dict__,'system')(cmd)\n",
+                "import os\ngetattr(*(os,'system'))(cmd)\n",
+                "import os\nsetattr(*(c,'o',os))\nc.o.system(cmd)\n",
+        ):
+            self.assertTrue(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), source)
+        for source in ("o,x=(t:=(record,1))\no.window\n",
+                       "c.__dict__ |= {'window':1}\nc.window\n",
+                       "getattr(*(record,'window'))\n"):
+            self.assertEqual(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), [], source)
+
+
 if __name__ == "__main__":
     unittest.main()
