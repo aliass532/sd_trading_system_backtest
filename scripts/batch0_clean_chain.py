@@ -207,6 +207,24 @@ def _dangerous(resolved: str) -> bool:
 # time, because an aliased builtin is only known once bindings are.
 # An unknown starred segment or an unordered sequence binds its known
 # elements conservatively (any plain target), like a set unpacking.
+# R9 (the R8 cross term): a ``**`` argument still expanded to its
+# literal entries alone, so a whole namespace merged that way
+# (``c.__dict__.update(**os.__dict__)``) lost its mapping kind -- or
+# vanished outright when wrapped (``**{**ns}``, ``**dict(ns)``), whose
+# literal entries are an empty list, not no mapping.  The call
+# normaliser therefore keeps the residual ``**`` beside the entries it
+# expands whenever the spread can be a namespace mapping, and every
+# consumer of a spread judges that residual by the same criterion as
+# the positional spelling: namespace writes (bound, stored, unbound
+# twin, ``methodcaller``, ``operator.call``), mapping constructors and
+# copies, dict-literal/``|`` merges and ``match`` subjects, and the
+# keyword consumers (contexts, sequence builtins, each gate's call
+# criterion) through the expanded entries.  ``__ior__``/``__or__`` and
+# ``operator.ior``/``or_`` are the ``|=``/``|`` merge spelled as calls,
+# and a namespace ``.items()`` is that namespace's pairs; the
+# positional-only writers (``setdefault``/``setitem``/``setattr``,
+# runtime-checked: they take no keyword arguments) have no ``**``
+# spelling to judge.
 #
 # A computed, concatenated or decoded name, a container element (a
 # sequence or dict stored in a name, star/
@@ -222,7 +240,7 @@ def _dangerous(resolved: str) -> bool:
 # the core copy: one semantics, never three.
 _OS_ALIASES = {"posix": "os", "nt": "os"}
 _MAP_METHODS = ("get", "pop", "setdefault", "__getitem__", "copy",
-                "update", "__setitem__")
+                "update", "__setitem__", "__ior__", "__or__", "items")
 _MAP_TYPES = ("dict", "MappingProxyType", "Mapping", "MutableMapping",
               "OrderedDict", "defaultdict", "Counter", "UserDict",
               "ChainMap")   # R8: every stdlib mapping twin, not four
@@ -280,7 +298,8 @@ def _classify(chain: str) -> tuple:
         return ("attrmethod", receiver, c)
     if leaf in _FACTORIES:
         return ("factory", leaf, c)
-    if leaf == "getitem" or c == "operator.call":
+    if leaf == "getitem" or c in ("operator.call", "operator.ior",
+                                    "operator.or_"):
         return ("lookup", f"operator.{leaf}", c)
     if leaf == "setitem" or (leaf == "setattr"
                              and receiver in ("", "builtins")):
@@ -325,10 +344,17 @@ def _values(node, bindings) -> list:
         found.extend(_classify(f"{v[1]}.{node.attr}" if v[1] else node.attr)
                      for v in bindings.get(".", ()) if v[0] == "mapping")
         for value in _values(node.value, bindings):
-            if value[0] == "mapping":
+            if node.attr == "__call__":
+                found.append(value)   # g.__call__ is g, getter included
+            elif value[0] == "mapping":
+                # A mapping's own __getattribute__ reads the mapping
+                # object (its update), not the namespace it holds.
                 found.append(("mapmethod", node.attr, value[1],
                               f"{value[2]}.{node.attr}")
                              if node.attr in _MAP_METHODS else
+                             _classify(f"{value[2]}.{node.attr}")
+                             if node.attr in ("__getattribute__",
+                                              "__getattr__") else
                              _classify(f"{value[1]}.{node.attr}"
                                        if value[1] else node.attr))
             elif value[-1]:
@@ -355,7 +381,10 @@ def _call_variants(node, bindings) -> list:
     wrapped in a walrus/conditional/concatenation -- one variant per
     alternative), a literal ``**`` through the one mapping normaliser,
     and ``operator.call(f, ...)`` is ``f(...)`` however ``f`` was bound.
-    An unknown star or ``**`` stays as spelled and matches nothing.
+    A spread that can be a namespace mapping keeps its residual ``**``
+    beside the entries it expands (R9): the entries of ``**{**ns}`` are
+    an empty list, not no mapping, so the kind must travel to every
+    consumer.  An unknown star or ``**`` stays as spelled.
     Lookups, writes, call values and each gate's call criterion all
     consume this, so no consumer re-reads raw ``args``.
     """
@@ -370,8 +399,12 @@ def _call_variants(node, bindings) -> list:
                         for o in options or [[arg]]][:32]
     kw_variants = [[]]
     for kw in node.keywords:
+        # R9: entries AND kind -- a namespace spread stays as a residual
+        # ``**`` next to whatever literal entries it also carries.
+        residual = [kw] if kw.arg is None and any(
+            v[0] == "mapping" for v in _values(kw.value, bindings)) else []
         options = [[ast.keyword(arg=name, value=expr)
-                    for name, expr in entries]
+                    for name, expr in entries] + residual
                    for entries in _mappings(kw.value, bindings)] \
             if kw.arg is None else []
         kw_variants = [v + o for v in kw_variants
@@ -428,6 +461,13 @@ def _call_values(node, bindings) -> list:
                 found.extend(v for e in _context_values(node.func.value,
                                                         bindings)
                              for v in _values(e, bindings))
+            if isinstance(node.func, ast.Attribute) \
+                    and node.func.attr in ("__or__", "__ior__"):
+                # ``{} | ns`` spelled as a call: the plain receiver has
+                # no namespace kind, the merged mapping still travels.
+                found.extend(v for e in [node.func.value] + node.args[:1]
+                             for v in _values(e, bindings)
+                             if v[0] == "mapping")
             for value in _values(node.func, bindings):
                 leaf = value[-1].rsplit(".", 1)[-1]
                 if value[0] == "lookup" and value[1] in ("vars", "globals",
@@ -450,17 +490,27 @@ def _call_values(node, bindings) -> list:
                                   tuple((kw.arg, kw.value)
                                         for kw in node.keywords), ""))
                 elif value[0] == "getter" and value[1] == "methodcaller" \
-                        and value[2] and _literal(value[2][0]) == "copy" \
+                        and value[2] and _literal(value[2][0]) in (
+                            "copy", "items", "__or__", "__ior__") \
                         and node.args:
-                    found.extend(v for v in _values(node.args[0], bindings)
+                    # The receiver's namespace, and for a merge the
+                    # merged one's too (R9).
+                    found.extend(v for e in [node.args[0]] + list(value[2][1:])
+                                 for v in _values(e, bindings)
                                  if v[0] == "mapping")
-                elif value[0] == "mapmethod" and value[1] == "copy":
+                elif value[0] == "mapmethod" and value[1] in (
+                        "copy", "items", "__or__", "__ior__"):
                     found.append(("mapping", value[2],
                                   f"{value[2]}.__dict__" if value[2]
                                   else "__builtins__"))
-                elif value[0] == "lookup" and value[1] == "dict.copy" \
-                        and node.args:
-                    found.extend(v for v in _values(node.args[0], bindings)
+                    found.extend(v for e in node.args[:1]
+                                 for v in _values(e, bindings)
+                                 if v[0] == "mapping")
+                elif value[0] == "lookup" and value[1] in (
+                        "dict.copy", "dict.items", "dict.__or__",
+                        "dict.__ior__", "operator.or_", "operator.ior"):
+                    found.extend(v for e in node.args[:2]
+                                 for v in _values(e, bindings)
                                  if v[0] == "mapping")
                 elif leaf in _MAP_TYPES and value[0] == "chain":
                     # dict(vars(os)), ChainMap/Counter/UserDict(os.__dict__),
@@ -581,7 +631,8 @@ def _lookups(node, bindings=None) -> list:
             elif kind == "lookup" and (value[1].startswith("dict.")
                                         or value[1] == "operator.getitem") \
                     and value[1] not in ("dict.copy", "dict.update",
-                                         "dict.__setitem__") \
+                                         "dict.__setitem__", "dict.__ior__",
+                                         "dict.__or__", "dict.items") \
                     and len(args) >= 2:
                 found.extend((r, _literal(args[1]))
                              for r in mappings(args[0]) or [None])
@@ -874,6 +925,14 @@ def _update_entries(args, keywords, bindings) -> list:
     return entries + (_entries(args[0], bindings) if args else [])
 
 
+def _merge_exprs(args, keywords) -> list:
+    """Every whole mapping one merge call carries (R9): the positional
+    argument and each residual ``**`` the call normaliser kept, so no
+    consumer judges one spelling of a merge and not the other."""
+    return list(args[:1]) + [kw.value for kw in keywords
+                             if kw.arg is None]
+
+
 def _merge_pairs(receiver, arg, bindings) -> list:
     """Merging a whole namespace mapping (R8): into a namespace it binds
     that namespace's names (``"."``/``""`` markers), into a plain name
@@ -884,6 +943,8 @@ def _merge_pairs(receiver, arg, bindings) -> list:
     spaces = [v for v in _values(receiver, bindings) if v[0] == "mapping"]
     if spaces:
         return [("" if not v[1] else ".", arg) for v in spaces]
+    if isinstance(receiver, ast.NamedExpr):   # (d := {}).update(**ns)
+        receiver = receiver.target
     return [(receiver, arg)] if isinstance(receiver,
                                            (ast.Name, ast.Attribute)) else []
 
@@ -912,11 +973,12 @@ def _write_pairs(node, bindings) -> list:
             return [(_subscript(receiver, _literal(args[0])), args[1])]
         if len(args) >= 3 and _literal(args[1]):
             return [(_subscript(args[0], _literal(args[1])), args[2])]
-    if leaf == "update" and receiver is not None:
+    if leaf in ("update", "__ior__") and receiver is not None:
         return [(_subscript(receiver, name), expr)
                 for name, expr in _update_entries(args, node.keywords,
                                                   bindings)] + \
-            (_merge_pairs(receiver, args[0], bindings) if args else [])
+            [pair for expr in _merge_exprs(args, node.keywords)
+             for pair in _merge_pairs(receiver, expr, bindings)]
     return []
 
 
@@ -941,38 +1003,44 @@ def _call_writes(node, bindings) -> list:
                 found.append((_subscript(args[0], _literal(args[1])),
                               args[2]))
             elif value[0] == "mapmethod" and value[1] in (
-                    "update", "setdefault", "__setitem__"):
+                    "update", "__ior__", "setdefault", "__setitem__"):
                 entries = _update_entries(args, node.keywords, bindings) \
-                    if value[1] == "update" else \
+                    if value[1] in ("update", "__ior__") else \
                     [(_literal(args[0]), args[1])] if len(args) >= 2 \
                     and _literal(args[0]) else []
                 found.extend(((f".{name}" if value[2] else name), expr)
                              for name, expr in entries)
-                if value[1] == "update" and args and any(
-                        v[0] == "mapping"
-                        for v in _values(args[0], bindings)):
-                    found.append(("" if not value[2] else ".", args[0]))
+                if value[1] in ("update", "__ior__"):
+                    found.extend(("" if not value[2] else ".", expr)
+                                 for expr in _merge_exprs(args, node.keywords)
+                                 if any(v[0] == "mapping" for v in
+                                        _values(expr, bindings)))
             elif value[0] == "lookup" and value[1] in (
-                    "dict.update", "dict.setdefault", "dict.__setitem__") \
-                    and args:
+                    "dict.update", "dict.__ior__", "operator.ior",
+                    "dict.setdefault", "dict.__setitem__") and args:
+                merging = value[1] not in ("dict.setdefault",
+                                           "dict.__setitem__")
                 entries = _update_entries(args[1:], node.keywords, bindings) \
-                    if value[1] == "dict.update" else \
+                    if merging else \
                     [(_literal(args[1]), args[2])] if len(args) >= 3 \
                     and _literal(args[1]) else []
                 found.extend((_subscript(args[0], name), expr)
                              for name, expr in entries)
-                if value[1] == "dict.update" and len(args) > 1:
-                    found.extend(_merge_pairs(args[0], args[1], bindings))
+                if merging:
+                    found.extend(pair for expr in _merge_exprs(
+                        args[1:], node.keywords)
+                        for pair in _merge_pairs(args[0], expr, bindings))
             elif value[0] == "getter" and value[1] == "methodcaller" \
                     and value[2] and args:
                 method, rest = _literal(value[2][0]), list(value[2][1:])
-                if method == "update":
+                if method in ("update", "__ior__"):
                     entries = (_entries(rest[0], bindings) if rest else []) \
                         + [(k, e) for k, e in value[3] if k]
                     found.extend((_subscript(args[0], name), expr)
                                  for name, expr in entries)
-                    if rest:
-                        found.extend(_merge_pairs(args[0], rest[0], bindings))
+                    found.extend(pair for expr in list(rest[:1]) + [
+                        e for k, e in value[3] if k is None]
+                        for pair in _merge_pairs(args[0], expr, bindings))
                 elif method in ("__setitem__", "setdefault") \
                         and len(rest) >= 2 and _literal(rest[0]):
                     found.append((_subscript(args[0], _literal(rest[0])),
@@ -1118,7 +1186,8 @@ def _collect(tree):
     def candidate(node):
         if _write_pairs(node, {}) or _leaf(node.func) in (
                 "call", "setattr", "setitem", "update", "setdefault",
-                "__setitem__", "__setattr__"):
+                "__setitem__", "__setattr__", "__ior__", "ior",
+                "__call__"):
             return True
         if isinstance(node.func, ast.Name):
             return node.func.id in bound

@@ -351,5 +351,32 @@ class PassthroughAndLedgerTests(unittest.TestCase):
                 source, filename="scripts/newchain.py"), [], source)
 
 
+    def test_bt0_01_r9_dstar_namespace_keeps_its_kind_is_red(self):
+        for source in (
+                "import os\nc.__dict__.update(**os.__dict__)\nc.system(cmd)\n",
+                "import os\nd=os.__dict__\nc.__dict__.update(**d)\nc.system(cmd)\n",
+                "import os\nc.__dict__.update(**os.__dict__.copy())\nc.system(cmd)\n",
+                "import os\nd=c.__dict__\nd.update(**os.__dict__)\nc.system(cmd)\n",
+                "import os\nc.__dict__.update(**{**os.__dict__})\nc.system(cmd)\n",
+                "import os\nc.__dict__.update(**dict(os.__dict__))\nc.system(cmd)\n",
+                "import os\ndict(**{**os.__dict__})['system'](cmd)\n",
+                "import os\ndict.update(c.__dict__,**os.__dict__)\nc.system(cmd)\n",
+                "import os\nfrom operator import methodcaller\n"
+                "methodcaller('update',**os.__dict__)(c.__dict__)\nc.system(cmd)\n",
+                "import os\nglobals().update(**os.__dict__)\nsystem(cmd)\n",
+                "import os\nvars(c).update(**os.__dict__)\nc.system(cmd)\n",
+                "import os\nc.__dict__.__ior__(os.__dict__)\nc.system(cmd)\n",
+                "import os, operator\noperator.or_({},os.__dict__)['system'](cmd)\n",
+                "import os\nd.update(**os.__dict__)\nd['system'](cmd)\n",
+        ):
+            self.assertTrue(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), source)
+        for source in ("c.__dict__.update(**record.__dict__)\nc.window\n",
+                       "c.__dict__.update(**cfg)\nc.window\n",
+                       "dict(**record.__dict__)['window']\n"):
+            self.assertEqual(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), [], source)
+
+
 if __name__ == "__main__":
     unittest.main()
