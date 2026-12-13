@@ -33,6 +33,10 @@ BANNED_NAMES = {"eval", "exec", "compile", "__import__", "globals",
 BUILTIN_BASES = {"ValueError", "RuntimeError", "TypeError", "KeyError",
                  "Exception", "object"}
 BUILTIN_DECORATORS = {"property", "classmethod", "staticmethod"}
+BUILTIN_CLASSES = BUILTIN_BASES | BUILTIN_DECORATORS | {
+    "bool", "bytes", "bytearray", "complex", "dict", "float",
+    "frozenset", "int", "list", "range", "set", "slice", "str",
+    "tuple", "type"}
 
 
 def _load_registry(path):
@@ -99,7 +103,7 @@ def _scopes(tree):
 
 
 def _own_instance(tree):
-    """SG-R3/R4: which ``self.<attr>`` mutations are a real instance's.
+    """SG-R3/R4/R5: which ``self.<attr>`` mutations are a real instance's.
 
     The name ``self`` proves nothing: a plain function can name a
     parameter ``self`` and be handed ``Path``, and a method can rebind
@@ -116,15 +120,15 @@ def _own_instance(tree):
     assignment, walrus, loop/with/except/match target, unpacking,
     nested parameter or definition, import alias, global/nonlocal.
     Nested closures keep the instance; a nested class is its own scope
-    and is judged on its own methods.  Also returns each local class's
-    effective instance methods over the statically visible inheritance
-    chain (SG-R4: an inherited method taken unbound off a subclass or
-    grandchild hands it a foreign object just as surely; an override
-    by a true property/classmethod/staticmethod or a plain class
-    attribute is that class's own answer), so taking one unbound off
-    any class in the chain is refused.  This binds the mutation syntax
-    to a real method scope; it is not a sandbox against dynamic
-    function-object invocation or class aliases (declared residual).
+    and is judged on its own methods.  SG-R5 (user ruling A, conservative
+    discipline): there is no effective-method, override or MRO model
+    here at all.  Taking any attribute off a class name is default-deny
+    in ``check_source`` unless that exact place is registered, so
+    inheritance, conditional or deleted bindings, descriptor identity
+    and same-named classes in other scopes are never decided -- they
+    are red.  This binds the mutation syntax to a real method scope;
+    it is not a sandbox against dynamic function-object invocation or
+    class aliases (declared residual).
     """
 
     def bound(nodes):
@@ -173,10 +177,13 @@ def _own_instance(tree):
         return found, declared
 
     module, _ = bound(tree.body)
-    # A function that assigns a declared global binds the module name,
-    # whenever it is called; the builtin is gone for the whole file.
+    # A function or class body that assigns a declared global binds
+    # the module name, whenever it runs; the builtin is gone for the
+    # whole file (SG-R5: class bodies count too, and a declared
+    # nonlocal is treated the same way rather than decided).
     for fn in ast.walk(tree):
-        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef,
+                           ast.ClassDef)):
             names, declared = bound(fn.body)
             module |= names & declared
     classes = []          # (class, names visible to its body)
@@ -202,18 +209,11 @@ def _own_instance(tree):
             visit(child, lexical)
 
     visit(tree, module)
-    allowed, own, bases = set(), {}, {}
+    allowed = set()
     for cls, visible in classes:
-        # A plain class attribute overrides an inherited method.
-        surface = {name: False for name in bound(cls.body)[0]}
         for fn in cls.body:
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            true_builtin = {d.id for d in fn.decorator_list
-                            if isinstance(d, ast.Name)
-                            and d.id in BUILTIN_DECORATORS
-                            and d.id not in visible}
-            surface[fn.name] = not true_builtin
             params = fn.args.posonlyargs + fn.args.args
             if not params or params[0].arg != "self" \
                     or len(fn.args.defaults) >= len(params) \
@@ -258,21 +258,7 @@ def _own_instance(tree):
                 id(n) for n in nodes if isinstance(n, ast.Attribute)
                 and isinstance(n.ctx, (ast.Store, ast.Del))
                 and isinstance(n.value, ast.Name) and n.value.id == "self")
-        own.setdefault(cls.name, {}).update(surface)
-        bases.setdefault(cls.name, []).extend(
-            b.id for b in cls.bases if isinstance(b, ast.Name))
-
-    def effective(name, seen):
-        if name in seen or name not in own:
-            return {}
-        out = {}
-        for base in reversed(bases[name]):
-            out.update(effective(base, seen | {name}))
-        out.update(own[name])
-        return out
-
-    return allowed, {name: {m for m, instance in effective(name, set()).items()
-                            if instance} for name in own}
+    return allowed
 
 def check_source(source, *, path, entry):
     problems = []
@@ -314,11 +300,55 @@ def check_source(source, *, path, entry):
                 if not found["module"].startswith(("research", "tools")):
                     external_symbols[binding] = (found["module"], symbol)
     bindings = set(modules) | set(symbols)
-    own_mutations, instance_methods = _own_instance(tree)
+    own_mutations = _own_instance(tree)
     local_classes = {n.name for n in ast.walk(tree)
                       if isinstance(n, ast.ClassDef)}
     local_functions = {n.name for n in ast.walk(tree)
                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    # SG-R5 (user ruling A): an attribute taken off a class name -- a
+    # local class in any scope, an imported symbol, or a builtin class
+    # -- is default-deny.  No MRO, override, conditional-binding or
+    # descriptor winner is computed; uncertain is red.  The only
+    # allowance is a registry entry for this file binding the exact
+    # shape, scope and count (no wildcard, class or file exemption),
+    # consumed once per registered occurrence like exemptions above.
+    class_names = local_classes | set(symbols) | BUILTIN_CLASSES
+    registered = entry.get("class_accesses", [])
+    if not isinstance(registered, list):
+        flag(tree, "class_accesses is not a list of exact registrations")
+        registered = []
+    class_allowance = {}
+    for access in registered:
+        shape = access.get("shape") if isinstance(access, dict) else None
+        parts = shape.split(".") if isinstance(shape, str) else []
+        if not isinstance(access, dict) \
+                or set(access) != {"shape", "reason", "scope", "count"} \
+                or len(parts) != 2 \
+                or not all(part.isidentifier() for part in parts) \
+                or not isinstance(access.get("reason"), str) \
+                or not access["reason"] \
+                or not isinstance(access.get("scope"), str) \
+                or not access["scope"] \
+                or type(access.get("count")) is not int \
+                or access["count"] < 1:
+            flag(tree, f"broad or malformed class access registration "
+                       f"{access!r} (exact shape/scope/count/reason only)")
+            continue
+        key = (shape, access["scope"])
+        if key in class_allowance:
+            flag(tree, f"duplicate class access registration {key!r}")
+            continue
+        class_allowance[key] = access["count"]
+    class_access_ids = set()
+    for node in candidates:
+        if isinstance(node, ast.Attribute) \
+                and isinstance(node.ctx, ast.Load) \
+                and isinstance(node.value, ast.Name) \
+                and node.value.id in class_names:
+            key = (ast.unparse(node), scopes[id(node)])
+            if class_allowance.get(key, 0) > 0:
+                class_allowance[key] -= 1
+                class_access_ids.add(id(node))
     exempt_calls = {id(n.func) for n in ast.walk(tree)
                     if isinstance(n, ast.Call) and id(n) in exempt_ids}
     for node in ast.walk(tree):
@@ -404,10 +434,13 @@ def check_source(source, *, path, entry):
                            "under the name self")
             if isinstance(node.ctx, ast.Load) \
                     and isinstance(node.value, ast.Name) \
-                    and node.attr in instance_methods.get(node.value.id, ()):
-                flag(node, f"unbound instance method {shape!r} refused: "
-                           "call it on an instance, not off the class with "
-                           "a foreign object as self")
+                    and node.value.id in class_names \
+                    and id(node) not in class_access_ids:
+                flag(node, f"class access {shape!r} refused: taking a "
+                           "method, descriptor or attribute off a class "
+                           "is default-deny (no MRO or override winner is "
+                           "computed); call it on an instance, or register "
+                           "this exact shape, scope and count")
             if node.attr.startswith("__") and id(node) not in exempt_ids:
                 flag(node, f"dunder access {shape!r} (exact exemption required)")
             if isinstance(node.value, ast.Call) \

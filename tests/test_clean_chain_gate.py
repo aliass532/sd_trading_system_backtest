@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import shutil
+from copy import deepcopy
 import sys
 from pathlib import Path
 
@@ -149,3 +150,54 @@ def test_sg_r4_legitimate_inheritance_stays_green():
         assert gate.check_source((ROOT / DRIVER).read_text() + good,
                                  path=DRIVER,
                                  entry=REGISTRY["files"][DRIVER]) == [], good
+
+
+# SG-R5: user ruling A -- class access default-deny, no MRO model
+
+_BMUT = "self.read_bytes = lambda *a, **k: b'x'"
+_BL = f"\nclass _L:\n    def mkdir(self):\n        {_BMUT}\n"
+
+
+@pytest.mark.parametrize("bad", [
+    "\nclass _A:\n    @property\n    def mkdir(self):\n        return 1\n"
+    "class _B(_A):\n    pass\nclass _C(_A):\n    def mkdir(self):\n"
+    f"        {_BMUT}\nclass _D(_B, _C):\n    pass\n_D.mkdir(Path)\n",
+    f"\nclass _A:\n    def mkdir(self):\n        {_BMUT}\n"
+    "class _B(_A):\n    @property\n    def mkdir(self):\n        return 1\n"
+    "class _C(_A):\n    pass\nclass _D(_C, _B):\n    pass\nx = _D.mkdir\n",
+    _BL + "class _M(_L):\n    mkdir: int\n_M.mkdir(Path)\n",
+    _BL + "class _M(_L):\n    mkdir = 1\n    del mkdir\n_M.mkdir(Path)\n",
+    _BL + "class _M(_L):\n    if False:\n        mkdir = 1\n_M.mkdir(Path)\n",
+    "\nclass _X:\n    global property\n    property = lambda f: f\n"
+    f"class _L:\n    @property\n    def mkdir(self):\n        {_BMUT}\n",
+    _BL + "def _g():\n    class _L:\n        mkdir = 1\n    return _L\n"
+          "_L.mkdir(Path)\n",
+    "\nclass _L:\n    @classmethod\n    def mkdir(cls):\n        return 1\n"
+    "x = _L.mkdir()\n",
+    "\nclass _L:\n    mkdir = 1\nx = _L.mkdir\n",
+])
+def test_sg_r5_class_access_default_deny_red(bad):
+    assert gate.check_source((ROOT / DRIVER).read_text() + bad, path=DRIVER,
+                             entry=REGISTRY["files"][DRIVER]), bad
+
+
+def test_sg_r5_exact_registration_and_instances_stay_green():
+    entry = deepcopy(REGISTRY["files"][DRIVER])
+    entry["class_accesses"] = [
+        {"shape": "_L.mkdir", "reason": "synthetic exact place",
+         "scope": "_g", "count": 1}]
+    source = (ROOT / DRIVER).read_text() + (
+        "\nclass _L:\n    @classmethod\n    def mkdir(cls):\n"
+        "        return 1\ndef _g():\n    return _L.mkdir()\n")
+    assert gate.check_source(source, path=DRIVER, entry=entry) == []
+    assert gate.check_source(source + "\ndef _h():\n    return _L.mkdir()\n",
+                             path=DRIVER, entry=entry)
+    entry["class_accesses"] = [
+        {"shape": "_L.*", "reason": "x", "scope": "_g", "count": 1}]
+    assert gate.check_source((ROOT / DRIVER).read_text(), path=DRIVER,
+                             entry=entry)
+    assert gate.check_source(
+        (ROOT / DRIVER).read_text()
+        + "\nclass _L:\n    def mkdir(self, v):\n        self.name = v\n"
+          "_L().mkdir(1)\n",
+        path=DRIVER, entry=REGISTRY["files"][DRIVER]) == []
