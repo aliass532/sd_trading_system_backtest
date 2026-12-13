@@ -225,6 +225,25 @@ def _dangerous(resolved: str) -> bool:
 # positional-only writers (``setdefault``/``setitem``/``setattr``,
 # runtime-checked: they take no keyword arguments) have no ``**``
 # spelling to judge.
+# R10 (the R9 consumer axis): the spread kind travelled, but only to the
+# consumers the existing code branches named, so an ordinary standard-
+# library construction lost it again -- ``SimpleNamespace(**os.__dict__)``,
+# ``argparse.Namespace``, ``type('C', (), dict(**ns))``, ``__ror__``,
+# ``list(ns.items())``, ``UserDict(...).data``, ``{}.__class__`` and a
+# lookup default (``d.setdefault('d', dict(**ns))``).  A constructed
+# object is therefore a KIND (``built``: the namespace spaces and literal
+# entries it was built from, beside those spaces' own chains), judged by
+# the same attribute/subscript/lookup/``vars``/instantiation criteria as
+# the namespace itself, and mapping operations are one symmetric family:
+# ``__or__``/``__ror__``/``__ior__``/``|``/``|=``, ``copy``/``items`` in
+# their bound, unbound, ``methodcaller`` and sequence-reconstructed
+# (``list``/``tuple``/starred literal) spellings, a mapping's ``.data``,
+# the class of a mapping or literal (``type(c.__dict__)`` is ``dict``),
+# and the default a ``get``/``pop``/``setdefault``/``getattr`` can return.
+# Constructor entries also write the attribute namespace, like a literal
+# ``setattr``.  Still not covered, by name: ``types.new_class`` exec
+# bodies, ``namedtuple``/``make_dataclass`` field defaults, ``ChainMap``
+# ``.maps`` elements and ``copy.copy`` -- the stated limits below.
 #
 # A computed, concatenated or decoded name, a container element (a
 # sequence or dict stored in a name, star/
@@ -240,7 +259,8 @@ def _dangerous(resolved: str) -> bool:
 # the core copy: one semantics, never three.
 _OS_ALIASES = {"posix": "os", "nt": "os"}
 _MAP_METHODS = ("get", "pop", "setdefault", "__getitem__", "copy",
-                "update", "__setitem__", "__ior__", "__or__", "items")
+                "update", "__setitem__", "__ior__", "__or__", "__ror__",
+                "items")
 _MAP_TYPES = ("dict", "MappingProxyType", "Mapping", "MutableMapping",
               "OrderedDict", "defaultdict", "Counter", "UserDict",
               "ChainMap")   # R8: every stdlib mapping twin, not four
@@ -285,6 +305,11 @@ def _classify(chain: str) -> tuple:
         return ("mapping", "", c)
     if leaf == "__dict__" and receiver:
         return ("mapping", receiver, c)
+    if leaf == "__class__" and receiver \
+            and _classify(receiver)[0] == "mapping":
+        return ("chain", "dict")   # type(c.__dict__) / c.__dict__.__class__
+    if leaf == "SimpleNamespace" or c == "argparse.Namespace":
+        return ("ctor", leaf, c)   # R10: namespace object constructor
     if leaf in _MAP_METHODS and receiver:
         space = _classify(receiver)
         if space[0] == "mapping":
@@ -320,6 +345,24 @@ def _classify(chain: str) -> tuple:
     return ("chain", c)
 
 
+def _literal_class(expr) -> str:
+    """The class a literal (or plain constructor call) plainly is (R10):
+    ``{}.__class__`` and ``type({})`` are ``dict``, ``[].__class__`` is
+    ``list`` -- a constructor reached through its instance."""
+    while isinstance(expr, ast.NamedExpr):
+        expr = expr.value
+    kinds = {ast.Dict: "dict", ast.List: "list", ast.Tuple: "tuple",
+             ast.Set: "set"}
+    if type(expr) in kinds:
+        return kinds[type(expr)]
+    if isinstance(expr, ast.Constant):
+        return type(expr.value).__name__
+    if isinstance(expr, ast.Call) and _leaf(expr.func) in \
+            _MAP_TYPES + _SEQUENCE_BUILTINS + ("str", "object"):
+        return _leaf(expr.func)
+    return ""
+
+
 def _values(node, bindings) -> list:
     """Every typed value an expression can statically be (R6)."""
     if isinstance(node, ast.Name):
@@ -343,9 +386,34 @@ def _values(node, bindings) -> list:
         # like every attribute binding here.
         found.extend(_classify(f"{v[1]}.{node.attr}" if v[1] else node.attr)
                      for v in bindings.get(".", ()) if v[0] == "mapping")
+        if node.attr == "__class__" and _literal_class(node.value):
+            found.append(_classify(_literal_class(node.value)))
         for value in _values(node.value, bindings):
             if node.attr == "__call__":
                 found.append(value)   # g.__call__ is g, getter included
+            elif value[0] in ("built", "builtmap"):
+                # R10: a constructed object reads by the same criterion
+                # as the namespace it was built from; its __dict__ is
+                # that namespace mapping (plus its literal entries).
+                spaces, entries = value[1], value[2]
+                if value[0] == "builtmap" and node.attr in _MAP_METHODS:
+                    found.append(("builtmethod", node.attr, spaces,
+                                  entries, ""))
+                elif node.attr == "__dict__" or \
+                        (value[0] == "builtmap" and node.attr == "data"):
+                    found.append(("builtmap", spaces, entries, ""))
+                    found.extend(("mapping", o, f"{o}.__dict__" if o
+                                  else "__builtins__") for o in spaces)
+                else:
+                    found.extend(v for name, expr in entries
+                                 if name == node.attr
+                                 for v in _values(expr, bindings))
+                    found.extend(_classify(f"{o}.{node.attr}" if o
+                                           else node.attr) for o in spaces)
+            elif value[0] == "mapping" and node.attr == "data":
+                found.append(value)   # UserDict.data is the mapping
+            elif value[0] == "mapping" and node.attr == "__class__":
+                found.append(("chain", "dict"))
             elif value[0] == "mapping":
                 # A mapping's own __getattribute__ reads the mapping
                 # object (its update), not the namespace it holds.
@@ -363,7 +431,12 @@ def _values(node, bindings) -> list:
         found = [v for key, value in zip(node.keys, node.values)
                  if key is None for v in _values(value, bindings)
                  if v[0] == "mapping"]        # {**os.__dict__} is a copy
-    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+    elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        found = [v for elt in node.elts if isinstance(elt, ast.Starred)
+                 for v in _values(elt.value, bindings)
+                 if v[0] == "mapping"]   # [*ns.items()] is its pairs
+    elif isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.BitOr, ast.Add)):
         found = [v for side in (node.left, node.right)
                  for v in _values(side, bindings) if v[0] == "mapping"]
     elif isinstance(node, (ast.Call, ast.Subscript)):
@@ -452,6 +525,45 @@ def _context_values(expr, bindings) -> list:
     return found
 
 
+def _constructed(call, bindings) -> list:
+    """The built object one ordinary construction makes (R10), or ``[]``.
+
+    ``types.SimpleNamespace`` / ``argparse.Namespace`` (however bound:
+    from-import, alias, stored, ``getattr``) from their keywords and
+    residual ``**``, and three-argument ``type(name, bases, mapping)``
+    from its class mapping and any built base.  One kind carries the
+    namespace spaces and literal entries, so attribute, subscript,
+    lookup, ``vars`` and instantiation judge it like the namespace
+    itself; the spaces' own chains travel beside it.
+    """
+    found = []
+    for value in _values(call.func, bindings):
+        spaces, entries = [], []
+        if value[0] == "ctor":
+            exprs = [kw.value for kw in call.keywords if kw.arg is None]
+            entries = [(kw.arg, kw.value) for kw in call.keywords if kw.arg]
+        elif value[0] == "lookup" and value[1] == "type" \
+                and len(call.args) >= 3:
+            exprs = [call.args[2]]
+            entries = _entries(call.args[2], bindings)
+            for _m, _o, elts, _x in _sequences(call.args[1], bindings):
+                for elt in elts:
+                    for base in _values(elt, bindings):
+                        if base[0] == "built":
+                            spaces.extend(base[1])
+                            entries.extend(base[2])
+        else:
+            continue
+        spaces.extend(v[1] for expr in exprs
+                      for v in _values(expr, bindings) if v[0] == "mapping")
+        spaces = tuple(dict.fromkeys(spaces))
+        entries = tuple(dict.fromkeys(entries))
+        if spaces or entries:
+            found.append(("built", spaces, entries, ""))
+            found.extend(_classify(o) for o in spaces if o)
+    return found
+
+
 def _call_values(node, bindings) -> list:
     found = []
     if isinstance(node, ast.Call):
@@ -462,7 +574,7 @@ def _call_values(node, bindings) -> list:
                                                         bindings)
                              for v in _values(e, bindings))
             if isinstance(node.func, ast.Attribute) \
-                    and node.func.attr in ("__or__", "__ior__"):
+                    and node.func.attr in ("__or__", "__ior__", "__ror__"):
                 # ``{} | ns`` spelled as a call: the plain receiver has
                 # no namespace kind, the merged mapping still travels.
                 found.extend(v for e in [node.func.value] + node.args[:1]
@@ -476,12 +588,37 @@ def _call_values(node, bindings) -> list:
                         found.extend(("mapping", v[-1], f"{v[-1]}.__dict__")
                                      for v in _values(node.args[0], bindings)
                                      if v[-1])
+                        found.extend(("builtmap", v[1], v[2], "")
+                                     for v in _values(node.args[0], bindings)
+                                     if v[0] == "built")
                     else:
                         found.append(("mapping", "", "__builtins__"))
                 elif value[0] == "lookup" and value[1] == "type" \
                         and len(node.args) == 1:
                     found.extend(_classify(f"{c}.__class__")
                                  for c in _chains(node.args[0], bindings))
+                    if _literal_class(node.args[0]):
+                        found.append(_classify(_literal_class(node.args[0])))
+                elif value[0] == "built":
+                    found.append(value)   # instantiating a built class
+                    found.extend(_classify(o) for o in value[1] if o)
+                elif value[0] == "builtmethod" and value[1] in (
+                        "copy", "items", "__or__", "__ior__", "__ror__"):
+                    found.append(("builtmap", value[2], value[3], ""))
+                    found.extend(("mapping", o, f"{o}.__dict__" if o
+                                  else "__builtins__") for o in value[2])
+                    found.extend(v for e in node.args[:1]
+                                 for v in _values(e, bindings)
+                                 if v[0] == "mapping")
+                elif value[0] == "sequence" and value[1] in (
+                        "tuple", "list", "set", "frozenset", "iter",
+                        "reversed", "sorted", "filter") and node.args:
+                    # list(ns.items()) / tuple(ns.items()): the pairs,
+                    # reconstructed, are still that namespace (R10).
+                    source = node.args[1] if value[1] == "filter" \
+                        and len(node.args) > 1 else node.args[0]
+                    found.extend(v for v in _values(source, bindings)
+                                 if v[0] in ("mapping", "builtmap"))
                 elif value[0] == "factory":
                     # The raw literal argument expressions travel with
                     # the getter: a methodcaller is judged, and writes,
@@ -491,7 +628,7 @@ def _call_values(node, bindings) -> list:
                                         for kw in node.keywords), ""))
                 elif value[0] == "getter" and value[1] == "methodcaller" \
                         and value[2] and _literal(value[2][0]) in (
-                            "copy", "items", "__or__", "__ior__") \
+                            "copy", "items", "__or__", "__ior__", "__ror__") \
                         and node.args:
                     # The receiver's namespace, and for a merge the
                     # merged one's too (R9).
@@ -499,7 +636,7 @@ def _call_values(node, bindings) -> list:
                                  for v in _values(e, bindings)
                                  if v[0] == "mapping")
                 elif value[0] == "mapmethod" and value[1] in (
-                        "copy", "items", "__or__", "__ior__"):
+                        "copy", "items", "__or__", "__ior__", "__ror__"):
                     found.append(("mapping", value[2],
                                   f"{value[2]}.__dict__" if value[2]
                                   else "__builtins__"))
@@ -508,7 +645,8 @@ def _call_values(node, bindings) -> list:
                                  if v[0] == "mapping")
                 elif value[0] == "lookup" and value[1] in (
                         "dict.copy", "dict.items", "dict.__or__",
-                        "dict.__ior__", "operator.or_", "operator.ior"):
+                        "dict.__ior__", "dict.__ror__", "operator.or_",
+                        "operator.ior"):
                     found.extend(v for e in node.args[:2]
                                  for v in _values(e, bindings)
                                  if v[0] == "mapping")
@@ -521,6 +659,29 @@ def _call_values(node, bindings) -> list:
                     found.extend(v for e in exprs
                                  for v in _values(e, bindings)
                                  if v[0] == "mapping")
+            found.extend(_constructed(node, bindings))
+            # R10: what a lookup can return besides the looked-up value
+            # -- the default of get/pop/setdefault/getattr, bound,
+            # unbound, plain-receiver or methodcaller spelled.
+            defaults = []
+            if isinstance(node.func, ast.Attribute) and node.func.attr in (
+                    "get", "pop", "setdefault"):
+                at = 2 if _leaf(node.func.value) in _MAP_TYPES else 1
+                defaults += node.args[at:at + 1]
+            for value in _values(node.func, bindings):
+                if value[0] in ("mapmethod", "builtmethod") and value[1] in (
+                        "get", "pop", "setdefault"):
+                    defaults += node.args[1:2]
+                elif value[0] == "lookup" and (value[1] == "getattr"
+                                                or value[1] in (
+                        "dict.get", "dict.pop", "dict.setdefault")):
+                    defaults += node.args[2:3]
+                elif value[0] == "getter" and value[1] == "methodcaller" \
+                        and value[2] and _literal(value[2][0]) in (
+                        "get", "pop", "setdefault"):
+                    defaults += list(value[2][2:3])
+            found.extend(v for e in defaults
+                         for v in _values(e, bindings))
             found.extend(_found_values(node, bindings))
         return list(dict.fromkeys(found))
     return _found_values(node, bindings)
@@ -529,9 +690,10 @@ def _call_values(node, bindings) -> list:
 def _found_values(node, bindings) -> list:
     found = []
     for receiver, name in _lookups(node, bindings):
+        if name:
+            found.extend(bindings.get(f".{name.rsplit('.', 1)[-1]}", ()))
         if name and receiver is not None:
             found.append(_classify(f"{receiver}.{name}" if receiver else name))
-            found.extend(bindings.get(f".{name.rsplit('.', 1)[-1]}", ()))
             if not receiver:      # globals()/locals(): the bare name too
                 found.extend(bindings.get(name, ()))
     return found
@@ -551,8 +713,11 @@ def _chains(node, bindings=None) -> list:
         if isinstance(node, ast.BoolOp):
             return [c for v in node.values for c in _chains(v)]
         return []
-    return list(dict.fromkeys(v[-1] for v in _values(node, bindings)
-                              if v[-1]))
+    values = _values(node, bindings)
+    return list(dict.fromkeys(
+        [v[-1] for v in values if v[-1]]
+        + [o for v in values if v[0] in ("built", "builtmap")
+           for o in v[1] if o]))
 
 
 def _dotted(node) -> str:
@@ -569,8 +734,11 @@ def _lookups(node, bindings=None) -> list:
     looks up ``system`` on ``os``, not ``get`` on a mapping."""
     bindings = bindings or {}
     if isinstance(node, ast.Subscript):
-        return [(v[1], _literal(node.slice))
-                for v in _values(node.value, bindings) if v[0] == "mapping"]
+        values = _values(node.value, bindings)
+        return [(v[1], _literal(node.slice)) for v in values
+                if v[0] == "mapping"] + \
+            [(o, _literal(node.slice)) for v in values
+             if v[0] == "builtmap" for o in v[1] or (None,)]
     if isinstance(node, ast.Match):
         # A namespace mapping pattern is a literal lookup no tree walk
         # sees, like a class pattern's keyword attribute.
@@ -622,6 +790,10 @@ def _lookups(node, bindings=None) -> list:
                                                       "setdefault",
                                                       "__getitem__") and args:
                 found.append((value[2], _literal(args[0])))
+            elif kind == "builtmethod" and value[1] in (
+                    "get", "pop", "setdefault", "__getitem__") and args:
+                found.extend((o, _literal(args[0]))
+                             for o in value[2] or (None,))
             elif kind == "attrmethod" and args:
                 found.append((value[1], _literal(args[0])))
             elif kind == "lookup" and (value[1] == "getattr"
@@ -632,7 +804,8 @@ def _lookups(node, bindings=None) -> list:
                                         or value[1] == "operator.getitem") \
                     and value[1] not in ("dict.copy", "dict.update",
                                          "dict.__setitem__", "dict.__ior__",
-                                         "dict.__or__", "dict.items") \
+                                         "dict.__or__", "dict.__ror__",
+                                         "dict.items") \
                     and len(args) >= 2:
                 found.extend((r, _literal(args[1]))
                              for r in mappings(args[0]) or [None])
@@ -991,6 +1164,10 @@ def _call_writes(node, bindings) -> list:
     for node in _call_variants(node, bindings):
         args = node.args
         found.extend(_write_pairs(node, bindings))
+        # R10: constructor entries write the attribute namespace, like
+        # a literal setattr (SimpleNamespace(o=os), type(..., {'o': os})).
+        found.extend((f".{name}", expr) for v in _constructed(node, bindings)
+                     if v[0] == "built" for name, expr in v[2])
         for value in _values(node.func, bindings):
             if value[0] == "writer" and value[1] == "setattr" \
                     and len(args) >= 3 and _literal(args[1]):
@@ -1012,6 +1189,18 @@ def _call_writes(node, bindings) -> list:
                              for name, expr in entries)
                 if value[1] in ("update", "__ior__"):
                     found.extend(("" if not value[2] else ".", expr)
+                                 for expr in _merge_exprs(args, node.keywords)
+                                 if any(v[0] == "mapping" for v in
+                                        _values(expr, bindings)))
+            elif value[0] == "builtmethod" and value[1] in (
+                    "update", "__ior__", "setdefault", "__setitem__"):
+                entries = _update_entries(args, node.keywords, bindings) \
+                    if value[1] in ("update", "__ior__") else \
+                    [(_literal(args[0]), args[1])] if len(args) >= 2 \
+                    and _literal(args[0]) else []
+                found.extend((f".{name}", expr) for name, expr in entries)
+                if value[1] in ("update", "__ior__"):
+                    found.extend((".", expr)
                                  for expr in _merge_exprs(args, node.keywords)
                                  if any(v[0] == "mapping" for v in
                                         _values(expr, bindings)))
@@ -1187,7 +1376,7 @@ def _collect(tree):
         if _write_pairs(node, {}) or _leaf(node.func) in (
                 "call", "setattr", "setitem", "update", "setdefault",
                 "__setitem__", "__setattr__", "__ior__", "ior",
-                "__call__"):
+                "__call__", "SimpleNamespace", "Namespace", "type"):
             return True
         if isinstance(node.func, ast.Name):
             return node.func.id in bound
@@ -1370,6 +1559,14 @@ def check_new_chain_source(source: str, *, filename: str = "<memory>") -> list:
                                 f"{name} imported into the new chain")
         if isinstance(node, ast.Attribute):
             judge_attribute(node, node)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            # R10: a bare name a namespace merge bound is that chain,
+            # judged like the dotted reference.
+            resolved = _chains(node, bindings)
+            if any(_dangerous(r) for r in resolved):
+                problems.append(f"{filename}:{node.lineno}: process spawning "
+                                f"or old-stack reference {resolved} "
+                                "in the new chain")
         for receiver, name in _lookups(node, bindings):
             if not name:
                 continue

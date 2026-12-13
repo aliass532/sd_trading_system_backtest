@@ -378,5 +378,25 @@ class PassthroughAndLedgerTests(unittest.TestCase):
                 source, filename="scripts/newchain.py"), [], source)
 
 
+    def test_bt0_01_r10_constructed_object_keeps_its_kind_is_red(self):
+        for source in (
+                "import os\nos.__dict__.__ror__({})['system'](cmd)\n",
+                "import os\nfrom types import SimpleNamespace\nSimpleNamespace(**os.__dict__).system(cmd)\n",
+                "import os, argparse\nargparse.Namespace(**os.__dict__).system(cmd)\n",
+                "import os\ntype('C',(),dict(**os.__dict__)).system(cmd)\n",
+                "import os\ntype('C',(),dict(**os.__dict__))().system(cmd)\n",
+                "import os\nfrom types import SimpleNamespace\nvars(SimpleNamespace(**os.__dict__))['system'](cmd)\n",
+                "import os\ndict(list(os.__dict__.items()))['system'](cmd)\n",
+                "import os\n{}.get('x',dict(**os.__dict__))['system'](cmd)\n",
+                "import os\n{}.__class__(**os.__dict__)['system'](cmd)\n",
+        ):
+            self.assertTrue(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), source)
+        for source in ("from types import SimpleNamespace\nSimpleNamespace(**cfg).window\n",
+                       "type('C',(),{'window':1}).window\n"):
+            self.assertEqual(b0.check_new_chain_source(
+                source, filename="scripts/newchain.py"), [], source)
+
+
 if __name__ == "__main__":
     unittest.main()
