@@ -1,24 +1,23 @@
-# Quant mechanism chain: encrypted core+data in assets/quant (uploads host auth unavailable, release upload 401), secret only in decrypt step. Smoke only; discovery/id04 hard-blocked pending row-artifact ruling.
+# TEMPLATE (full ring): coordinator fills ENC pins after repack/rotation, then commits. Quant mechanism chain: encrypted core+data in assets/quant, payload secret only in decrypt step. id04 analysis completes in runner; artifact is summary counts/hashes only, per-row rows never leave runner memory. Formal population 0.
 name: quant
 on:
   workflow_dispatch:
     inputs:
       profile:
         type: choice
-        options: [smoke, discovery, id04]
+        options: [smoke, id04]
         required: true
 permissions:
   contents: read
 env:
   CORE_SHA: c12baad7965a761eb8577c14047cad04ba98add6
-  OVERLAY_ID: f692bada93a7036e1255b7bf996e4ee102ac6165a0b0a93fabf493324982b843
+  OVERLAY_ID: b5b6d2c267ac789e85c3bcc212fd99b0b612b641b9751c092292326451ce5086
   ENC_ASSET: payload_quant_v1.26.0.tar.gz.enc
-  ENC_SHA256: 0bdfeee368d27c97091464dadce7cff78c9dd56c5b012e6f9cf8b5c60659d4c8
-  RELEASE_TAG: repo-assets-quant
+  ENC_SHA256: fbca21f5b286d9f264cc91919eb299197a6591896dd1f35f2b3ed338247ac97a
   BATCH_ID: market_data_mt5_official_8002_20261212
   DATA_ASSET: market_data_mt5_official_8002_20261212_production5_M1-M15-H1-H4_json.tar.gz
   DATA_ENC_ASSET: market_data_mt5_official_8002_20261212_production5_M1-M15-H1-H4_json.tar.gz.enc
-  DATA_ENC_SHA256: 6196b724e3b1fac66052623035245ca81cb19723baa0e85edfaf472c31f5f46a
+  DATA_ENC_SHA256: e062a283abec8d560b7780aef7e11b5d43805e08bd895774dbc4363de90ea33d
   DATA_ASSET_SHA256: e0266eb6dc88fddad85673ca21db0fbaa8e28174aa475c3d21e95468dde49786
   JSON_MANIFEST_SHA256: 58d8664a13e490abf93e14d79f29a58ea6c93734f6352fd15ee46b36512b86c5
 jobs:
@@ -27,14 +26,14 @@ jobs:
     steps:
       - name: Fail closed while enc pins are unresolved
         run: |
-          for v in OVERLAY_ID ENC_SHA256 DATA_ENC_SHA256 RELEASE_TAG; do
+          for v in OVERLAY_ID ENC_SHA256 DATA_ENC_SHA256; do
             case "${!v}" in UNRESOLVED*)
               echo "::error::$v is ${!v}; BLOCKED unresolved pin"; exit 1;;
             esac
           done
-          if [ "${{ inputs.profile }}" != "smoke" ]; then
-            echo "::error::discovery/id04 hard-blocked pending B-3/B-5 plus explicit order"; exit 1
-          fi
+          case "${{ inputs.profile }}" in smoke|id04) ;; *)
+            echo "::error::profile must be smoke or id04"; exit 1;;
+          esac
   prepare:
     needs: preflight
     runs-on: ubuntu-latest
@@ -51,9 +50,11 @@ jobs:
   cell:
     needs: prepare
     runs-on: ubuntu-latest
-    # Heaviest local cell ~36 min detector time (XAUUSD M15); CI margin
-    # to be re-measured on discovery, not a trading number.
-    timeout-minutes: 180
+    # Heaviest local cell ~36 min detector time for one scan pass
+    # (XAUUSD M15); id04 scans the complete cell twice plus in-runner
+    # analysis, CI speed unmeasured, so 300 (under the 360 job cap).
+    # Engineering margin, not a trading number.
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
@@ -61,6 +62,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
+          # Floating 3.12: exact 3.12.3 unavailable on runner (run1); manifest records actual.
           python-version: '3.12'
       - name: Verify encrypted asset hash pins
         run: |
@@ -137,7 +139,7 @@ jobs:
           for p in sorted(pathlib.Path("cells").rglob("cell_manifest.json")):
               m=json.loads(p.read_text(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError("non-finite "+c)), object_pairs_hook=lambda pairs: (_ for _ in ()).throw(ValueError("duplicate key")) if len({k for k,_ in pairs})!=len(pairs) else dict(pairs))
               assert m.get("profile")==profile, (p,"profile")
-              assert m.get("schema")=="actions_quant_cell_v2", (p,"schema")
+              assert m.get("schema")=="actions_quant_cell_v3", (p,"schema")
               assert m.get("kind")=="conditional_existence_non_formal_population_mechanism_only", (p,"kind")
               for k,v in pins.items():
                   assert m.get(k)==v, (p,k,"does not match the workflow pin")
