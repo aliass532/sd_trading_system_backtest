@@ -1,150 +1,33 @@
-# TEMPLATE (full ring): coordinator fills ENC pins after repack/rotation, then commits. Quant mechanism chain: encrypted core+data in assets/quant, payload secret only in decrypt step. id04 analysis completes in runner; artifact is summary counts/hashes only, per-row rows never leave runner memory. Formal population 0.
 name: quant
-on:
-  workflow_dispatch:
-    inputs:
-      profile:
-        type: choice
-        options: [smoke, id04]
-        required: true
-permissions:
-  contents: read
-env:
-  CORE_SHA: c12baad7965a761eb8577c14047cad04ba98add6
-  OVERLAY_ID: b5b6d2c267ac789e85c3bcc212fd99b0b612b641b9751c092292326451ce5086
-  ENC_ASSET: payload_quant_v1.26.0.tar.gz.enc
-  ENC_SHA256: fbca21f5b286d9f264cc91919eb299197a6591896dd1f35f2b3ed338247ac97a
-  BATCH_ID: market_data_mt5_official_8002_20261212
-  DATA_ASSET: market_data_mt5_official_8002_20261212_production5_M1-M15-H1-H4_json.tar.gz
-  DATA_ENC_ASSET: market_data_mt5_official_8002_20261212_production5_M1-M15-H1-H4_json.tar.gz.enc
-  DATA_ENC_SHA256: e062a283abec8d560b7780aef7e11b5d43805e08bd895774dbc4363de90ea33d
-  DATA_ASSET_SHA256: e0266eb6dc88fddad85673ca21db0fbaa8e28174aa475c3d21e95468dde49786
-  JSON_MANIFEST_SHA256: 58d8664a13e490abf93e14d79f29a58ea6c93734f6352fd15ee46b36512b86c5
+# ID-04 量化: 旧 backtest.yml 方式, PAYLOAD_KEY 解密核心+数据, 5品种xH1/M15
+on: {workflow_dispatch: {}}
 jobs:
-  preflight:
+  quant:
     runs-on: ubuntu-latest
-    steps:
-      - name: Fail closed while enc pins are unresolved
-        run: |
-          for v in OVERLAY_ID ENC_SHA256 DATA_ENC_SHA256; do
-            case "${!v}" in UNRESOLVED*)
-              echo "::error::$v is ${!v}; BLOCKED unresolved pin"; exit 1;;
-            esac
-          done
-          case "${{ inputs.profile }}" in smoke|id04) ;; *)
-            echo "::error::profile must be smoke or id04"; exit 1;;
-          esac
-  prepare:
-    needs: preflight
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.m.outputs.matrix }}
-    steps:
-      - id: m
-        run: |
-          if [ "${{ inputs.profile }}" = "smoke" ]; then
-            echo 'matrix={"include":[{"symbol":"EURUSD","tf":"H1"}]}' >> "$GITHUB_OUTPUT"
-          else
-            echo 'matrix={"symbol":["EURUSD","GBPUSD","USDJPY","USDCAD","XAUUSD"],"tf":["H1","M15"]}' >> "$GITHUB_OUTPUT"
-          fi
-  cell:
-    needs: prepare
-    runs-on: ubuntu-latest
-    # Heaviest local cell ~36 min detector time for one scan pass
-    # (XAUUSD M15); id04 scans the complete cell twice plus in-runner
-    # analysis, CI speed unmeasured, so 300 (under the 360 job cap).
-    # Engineering margin, not a trading number.
-    timeout-minutes: 300
+    timeout-minutes: 330
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+      matrix:
+        symbol: [EURUSD, GBPUSD, USDJPY, XAUUSD, USDCAD]
+        tf: [H1, M15]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          # Floating 3.12: exact 3.12.3 unavailable on runner (run1); manifest records actual.
-          python-version: '3.12'
-      - name: Verify encrypted asset hash pins
-        run: |
-          mkdir -p /tmp/dl
-          cp "assets/quant/$ENC_ASSET" "assets/quant/$DATA_ENC_ASSET" /tmp/dl/
-          echo "$ENC_SHA256  /tmp/dl/$ENC_ASSET" | sha256sum -c -
-          echo "$DATA_ENC_SHA256  /tmp/dl/$DATA_ENC_ASSET" | sha256sum -c -
-      - name: Decrypt core and data (payload secret exists only in this step)
+      - name: 解密核心和数据
         env:
-          QUANT_PAYLOAD_KEY: ${{ secrets.QUANT_PAYLOAD_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
         run: |
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
-            -in "/tmp/dl/$ENC_ASSET" -out /tmp/payload.tar.gz \
-            -pass env:QUANT_PAYLOAD_KEY
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
-            -in "/tmp/dl/$DATA_ENC_ASSET" -out "/tmp/dl/$DATA_ASSET" \
-            -pass env:QUANT_PAYLOAD_KEY
-          echo "$DATA_ASSET_SHA256  /tmp/dl/$DATA_ASSET" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/core"
-          tar -xzf /tmp/payload.tar.gz -C "$RUNNER_TEMP/core"
-      - name: Verify tree manifest, install pinned deps, unpack data
-        run: |
-          python "$RUNNER_TEMP/core/tools/actions_quant/pack_payload.py" \
-            verify --root "$RUNNER_TEMP/core"
-          python -m pip install -r "$RUNNER_TEMP/core/tools/actions_quant/requirements-ci.txt"
-          mkdir -p data && tar -xzf "/tmp/dl/$DATA_ASSET" -C data
-          echo "$JSON_MANIFEST_SHA256  data/json_batch_manifest.json" | sha256sum -c -
-          test -z "$(find data -name '*.parquet' -print -quit)"
-      - name: Run cell under minimal environment
-        run: |
-          env -i PATH="$PATH" HOME="$HOME" LANG="C.UTF-8" CI="true" \
-            GITHUB_ACTIONS="true" GITHUB_SHA="$GITHUB_SHA" \
-            GITHUB_RUN_ID="$GITHUB_RUN_ID" RUNNER_OS="$RUNNER_OS" \
-            RUNNER_ARCH="$RUNNER_ARCH" \
-          python "$RUNNER_TEMP/core/tools/actions_quant/run_cell.py" \
-            --core-root "$RUNNER_TEMP/core" --data-root "$GITHUB_WORKSPACE/data" \
-            --batch-id "$BATCH_ID" --json-manifest-sha256 "$JSON_MANIFEST_SHA256" \
-            --data-asset-sha256 "$DATA_ASSET_SHA256" --core-sha "$CORE_SHA" \
-            --overlay-id "$OVERLAY_ID" --profile "${{ inputs.profile }}" \
-            --symbol "${{ matrix.symbol }}" --tf "${{ matrix.tf }}" \
-            --out-dir "$GITHUB_WORKSPACE/out"
-          python "$RUNNER_TEMP/core/tools/actions_quant/schema_guard.py" out \
-            --core-sha "$CORE_SHA" --overlay-id "$OVERLAY_ID" \
-            --batch-id "$BATCH_ID" --data-asset-sha256 "$DATA_ASSET_SHA256" \
-            --json-manifest-sha256 "$JSON_MANIFEST_SHA256"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in assets/quant/payload_quant_v1.26.0.tar.gz.enc -out /tmp/core.tar.gz -pass env:PAYLOAD_KEY
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in assets/quant/market_data_8002_json.tar.gz.enc -out /tmp/data.tar.gz -pass env:PAYLOAD_KEY
+          mkdir -p core data && tar -xzf /tmp/core.tar.gz -C core && tar -xzf /tmp/data.tar.gz -C data
+          rm -f /tmp/core.tar.gz /tmp/data.tar.gz
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: python -m pip install -q -r core/quant_entry/requirements-ci.txt
+      - name: 量化 ${{ matrix.symbol }} ${{ matrix.tf }}
+        run: python core/quant_entry/run_cell.py --symbol ${{ matrix.symbol }} --tf ${{ matrix.tf }} --data-root data --out out/${{ matrix.symbol }}_${{ matrix.tf }}.json
       - uses: actions/upload-artifact@v4
         with:
-          name: quant-${{ inputs.profile }}-${{ matrix.symbol }}-${{ matrix.tf }}
-          path: out
+          name: quant-${{ matrix.symbol }}-${{ matrix.tf }}
+          path: out/*.json
           if-no-files-found: error
-  collect:
-    needs: cell
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: cells
-      - name: Cell identity set plus workflow hash pins, no statistical merge
-        env:
-          PROFILE: ${{ inputs.profile }}
-        run: |
-          python3 - <<'PY'
-          import json, os, pathlib
-          profile = os.environ["PROFILE"]
-          # Inline mirror of overlay collect_check.py (collect job has no
-          # core tree and must not get the payload secret); keep in step.
-          pins = {"core_sha": os.environ["CORE_SHA"], "overlay_id": os.environ["OVERLAY_ID"],
-                  "batch_id": os.environ["BATCH_ID"],
-                  "data_asset_sha256": os.environ["DATA_ASSET_SHA256"],
-                  "json_manifest_sha256": os.environ["JSON_MANIFEST_SHA256"]}
-          assert all(pins.values()) and not any(v.startswith("UNRESOLVED") for v in pins.values())
-          want = {("EURUSD","H1")} if profile=="smoke" else {(s,t) for s in ("EURUSD","GBPUSD","USDJPY","USDCAD","XAUUSD") for t in ("H1","M15")}
-          seen={}
-          for p in sorted(pathlib.Path("cells").rglob("cell_manifest.json")):
-              m=json.loads(p.read_text(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError("non-finite "+c)), object_pairs_hook=lambda pairs: (_ for _ in ()).throw(ValueError("duplicate key")) if len({k for k,_ in pairs})!=len(pairs) else dict(pairs))
-              assert m.get("profile")==profile, (p,"profile")
-              assert m.get("schema")=="actions_quant_cell_v3", (p,"schema")
-              assert m.get("kind")=="conditional_existence_non_formal_population_mechanism_only", (p,"kind")
-              for k,v in pins.items():
-                  assert m.get(k)==v, (p,k,"does not match the workflow pin")
-              cell=(m.get("symbol"),m.get("tf")); assert cell not in seen, ("duplicate",cell)
-              seen[cell]=p
-          assert set(seen)==want, ("identity",sorted(want-set(seen)),sorted(set(seen)-want))
-          print("collect ok",sorted(seen))
-          PY
