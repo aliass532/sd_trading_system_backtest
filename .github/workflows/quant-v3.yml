@@ -108,12 +108,21 @@ jobs:
                   batch = json.loads(manifest.read_text())["batch"]
               except Exception:
                   continue
-              if batch == spec["data_batch"] and (manifest.parent / "raw_windows").is_dir():
-                  print(manifest.parent.resolve())
-                  break
+              if batch != spec["data_batch"]:
+                  continue
+              parent = manifest.parent
+              if (parent / "raw_windows").is_dir():
+                  print(parent.resolve()); break
+              if (parent / "windows").is_dir():
+                  (parent / "raw_windows").symlink_to(parent / "windows")
+                  print(parent.resolve()); break
           else:
+              print("decrypted data tree (names only):", file=sys.stderr)
+              for p in sorted(root.rglob("*")):
+                  if len(p.relative_to(root).parts) <= 3:
+                      print(" ", p.relative_to(root), file=sys.stderr)
               sys.exit("decrypted data: no manifest.json with batch "
-                       f"{spec['data_batch']!r} + raw_windows/ found")
+                       f"{spec['data_batch']!r} + raw_windows/ or windows/ found")
           PY
           )"
           echo "data_dir=$DATA_DIR" >> "$GITHUB_OUTPUT"
