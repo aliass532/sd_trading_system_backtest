@@ -1,25 +1,38 @@
 name: quant-v3
-# v3 批2+批3 zone_quant 量化（用户裁：同钥加密 v3 载荷，2026-12-17）。
-# 解密 assets/quant/payload_v3_zone_quant.tar.gz.enc（用户同钥加密后
-# 入仓）+ 既有 8002 数据资产，参数与 quant.yml 严格一致：
-# openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PAYLOAD_KEY
-# matrix 由 trial spec 生成：正式形态 5 品种 x 2 人口变体 = 10 格
-# （批2 重分类/批3 配对在格内完成）。spec 路径相对载荷根。
-# 正式人口仍为 0、净 R NULL、边未证明；formal spec 数值未裁前
-# 只跑 formal=false 通过性格。旧 quant.yml 与旧载荷不动。
+# v3 zone_quant 量化改在 backtest 仓跑（用户令 2026-12-17）。
+# 载荷 assets/quant/payload_v3_zone_quant.tar.gz.enc 为 v3 私有代码
+# allowlist 打包（pack_payload.py，源 commit 见载荷内
+# PAYLOAD_MANIFEST.json），以新钥匙加密，钥匙只存本仓 Actions
+# secret PAYLOAD_KEY_V3（生成后经 sealed-box 写入，值不经聊天/
+# 不入仓）；8002 数据资产仍用既有 secret PAYLOAD_KEY 解密。
+# 两把钥匙互不替代：PAYLOAD_KEY 解不了 v3 载荷，反之亦然。
+# openssl 参数与 quant.yml 一致：aes-256-cbc pbkdf2 iter 200000。
+# mode=random-box 为 L2 预注册匹配对照（逐格 JSON，不 merge，
+# 跨格合并未预注册）；mode=run-cell 为批2/批3 格 + merge。
+# formal 与 spec.formal 不一致 fail-closed；cluster 参数未裁前
+# 只跑 formal=false 描述层。正式人口 0、净 R NULL、边未证明。
+# 旧 quant.yml 与旧载荷不动。
 on:
   workflow_dispatch:
     inputs:
       trial_spec:
         description: "Trial spec JSON path inside payload"
         required: true
-        default: "backtest_lab/zone_quant/examples/pass_through_eurusd.json"
+        default: "backtest_lab/zone_quant/examples/l2_prereg_randombox.json"
         type: string
       formal:
         description: "Must match spec formal field"
         required: true
         default: false
         type: boolean
+      mode:
+        description: "random-box = L2 preregistered matched control per cell; run-cell = batch2/3 cells + merge"
+        required: true
+        default: random-box
+        type: choice
+        options:
+          - random-box
+          - run-cell
 permissions:
   contents: read
 jobs:
@@ -32,35 +45,38 @@ jobs:
       - uses: actions/checkout@v4
       - name: Decrypt v3 payload
         env:
-          PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
+          PAYLOAD_KEY_V3: ${{ secrets.PAYLOAD_KEY_V3 }}
         run: |
-          if [ -z "$PAYLOAD_KEY" ]; then echo "PAYLOAD_KEY secret missing"; exit 1; fi
-          if [ ! -f assets/quant/payload_v3_zone_quant.tar.gz.enc ]; then
-            echo "assets/quant/payload_v3_zone_quant.tar.gz.enc missing:"
-            echo "user same-key encryption step not yet landed in repo"
-            exit 1
-          fi
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in assets/quant/payload_v3_zone_quant.tar.gz.enc -out /tmp/core.tar.gz -pass env:PAYLOAD_KEY
-          mkdir -p core && tar -xzf /tmp/core.tar.gz -C core && rm -f /tmp/core.tar.gz
-          cat core/PAYLOAD_MANIFEST.json | head -n 5
+          if [ -z "$PAYLOAD_KEY_V3" ]; then echo "PAYLOAD_KEY_V3 secret missing"; exit 1; fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in assets/quant/payload_v3_zone_quant.tar.gz.enc -out "$RUNNER_TEMP/core.tar.gz" -pass env:PAYLOAD_KEY_V3
+          mkdir -p core && tar -xzf "$RUNNER_TEMP/core.tar.gz" -C core && rm -f "$RUNNER_TEMP/core.tar.gz"
+          python3 -c "import json; m=json.load(open('core/PAYLOAD_MANIFEST.json')); print('payload source_commit', m['source_commit'], 'files', len(m['files']))"
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
       - run: python -m pip install -q -r core/requirements.txt
-      - name: Validate spec and formal flag
+      - name: Validate spec, formal flag and mode
         working-directory: core
+        env:
+          TRIAL_SPEC: ${{ inputs.trial_spec }}
+          FORMAL_INPUT: ${{ inputs.formal }}
+          MODE_INPUT: ${{ inputs.mode }}
         run: |
-          python3 -m backtest_lab.zone_quant.cli validate-spec --spec "${{ inputs.trial_spec }}" --config-dir config
+          python3 -m backtest_lab.zone_quant.cli validate-spec --spec "$TRIAL_SPEC" --config-dir config
           python3 - <<'PY'
-          import json, sys
-          spec = json.load(open("${{ inputs.trial_spec }}"))
-          if spec["formal"] is not ("${{ inputs.formal }}" == "true"):
+          import json, os, sys
+          spec = json.load(open(os.environ["TRIAL_SPEC"]))
+          if spec["formal"] is not (os.environ["FORMAL_INPUT"] == "true"):
               sys.exit("formal input does not match spec formal field")
+          if os.environ["MODE_INPUT"] == "random-box" and "random_box" not in spec:
+              sys.exit("mode=random-box but spec has no random_box block")
           PY
       - name: Generate cell matrix
         id: gen
         working-directory: core
+        env:
+          TRIAL_SPEC: ${{ inputs.trial_spec }}
         run: |
-          echo "cells=$(python3 -m backtest_lab.zone_quant.cli matrix --spec "${{ inputs.trial_spec }}" --config-dir config)" >> "$GITHUB_OUTPUT"
+          echo "cells=$(python3 -m backtest_lab.zone_quant.cli matrix --spec "$TRIAL_SPEC" --config-dir config)" >> "$GITHUB_OUTPUT"
   cell:
     needs: matrix
     runs-on: ubuntu-latest
@@ -73,17 +89,21 @@ jobs:
       - name: Decrypt v3 payload and 8002 data
         id: data
         env:
+          PAYLOAD_KEY_V3: ${{ secrets.PAYLOAD_KEY_V3 }}
           PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
+          TRIAL_SPEC: ${{ inputs.trial_spec }}
         run: |
+          if [ -z "$PAYLOAD_KEY_V3" ]; then echo "PAYLOAD_KEY_V3 secret missing"; exit 1; fi
           if [ -z "$PAYLOAD_KEY" ]; then echo "PAYLOAD_KEY secret missing"; exit 1; fi
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in assets/quant/payload_v3_zone_quant.tar.gz.enc -out /tmp/core.tar.gz -pass env:PAYLOAD_KEY
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in assets/quant/market_data_8002_json.tar.gz.enc -out /tmp/data.tar.gz -pass env:PAYLOAD_KEY
-          mkdir -p core data && tar -xzf /tmp/core.tar.gz -C core && tar -xzf /tmp/data.tar.gz -C data
-          rm -f /tmp/core.tar.gz /tmp/data.tar.gz
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in assets/quant/payload_v3_zone_quant.tar.gz.enc -out "$RUNNER_TEMP/core.tar.gz" -pass env:PAYLOAD_KEY_V3
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in assets/quant/market_data_8002_json.tar.gz.enc -out "$RUNNER_TEMP/data.tar.gz" -pass env:PAYLOAD_KEY
+          mkdir -p core "$RUNNER_TEMP/data" && tar -xzf "$RUNNER_TEMP/core.tar.gz" -C core && tar -xzf "$RUNNER_TEMP/data.tar.gz" -C "$RUNNER_TEMP/data"
+          rm -f "$RUNNER_TEMP/core.tar.gz" "$RUNNER_TEMP/data.tar.gz"
           DATA_DIR="$(python3 - <<'PY'
-          import json, pathlib, sys
-          spec = json.load(open("core/${{ inputs.trial_spec }}"))
-          for manifest in pathlib.Path("data").rglob("manifest.json"):
+          import json, os, pathlib, sys
+          spec = json.load(open("core/" + os.environ["TRIAL_SPEC"]))
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "data"
+          for manifest in root.rglob("manifest.json"):
               try:
                   batch = json.loads(manifest.read_text())["batch"]
               except Exception:
@@ -101,15 +121,35 @@ jobs:
         with: {python-version: '3.12'}
       - run: python -m pip install -q -r core/requirements.txt
       - name: Run cell ${{ matrix.cell }}
+        if: inputs.mode == 'run-cell'
         working-directory: core
+        env:
+          TRIAL_SPEC: ${{ inputs.trial_spec }}
+          DATA_DIR: ${{ steps.data.outputs.data_dir }}
+          CELL_SYMBOL: ${{ matrix.symbol }}
+          CELL_VARIANT: ${{ matrix.variant }}
+          CELL_NAME: ${{ matrix.cell }}
         run: |
-          python3 -m backtest_lab.zone_quant.cli run-cell --spec "${{ inputs.trial_spec }}" --config-dir config --data-dir "${{ steps.data.outputs.data_dir }}" --symbol "${{ matrix.symbol }}" --variant "${{ matrix.variant }}" --out-dir "../results/${{ matrix.cell }}"
+          python3 -m backtest_lab.zone_quant.cli run-cell --spec "$TRIAL_SPEC" --config-dir config --data-dir "$DATA_DIR" --symbol "$CELL_SYMBOL" --variant "$CELL_VARIANT" --out-dir "../results/$CELL_NAME"
+      - name: Run random-box cell ${{ matrix.cell }}
+        if: inputs.mode == 'random-box'
+        working-directory: core
+        env:
+          TRIAL_SPEC: ${{ inputs.trial_spec }}
+          DATA_DIR: ${{ steps.data.outputs.data_dir }}
+          CELL_SYMBOL: ${{ matrix.symbol }}
+          CELL_VARIANT: ${{ matrix.variant }}
+          CELL_NAME: ${{ matrix.cell }}
+        run: |
+          mkdir -p "../results/$CELL_NAME"
+          python3 -m backtest_lab.zone_quant.cli random-box --spec "$TRIAL_SPEC" --config-dir config --data-dir "$DATA_DIR" --symbol "$CELL_SYMBOL" --variant "$CELL_VARIANT" --out "../results/$CELL_NAME/random_box.json"
       - uses: actions/upload-artifact@v4
         with:
           name: cell-${{ matrix.cell }}
           path: results/${{ matrix.cell }}
           if-no-files-found: error
   merge:
+    if: inputs.mode == 'run-cell'
     needs: cell
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -117,11 +157,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Decrypt v3 payload
         env:
-          PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
+          PAYLOAD_KEY_V3: ${{ secrets.PAYLOAD_KEY_V3 }}
         run: |
-          if [ -z "$PAYLOAD_KEY" ]; then echo "PAYLOAD_KEY secret missing"; exit 1; fi
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in assets/quant/payload_v3_zone_quant.tar.gz.enc -out /tmp/core.tar.gz -pass env:PAYLOAD_KEY
-          mkdir -p core && tar -xzf /tmp/core.tar.gz -C core && rm -f /tmp/core.tar.gz
+          if [ -z "$PAYLOAD_KEY_V3" ]; then echo "PAYLOAD_KEY_V3 secret missing"; exit 1; fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in assets/quant/payload_v3_zone_quant.tar.gz.enc -out "$RUNNER_TEMP/core.tar.gz" -pass env:PAYLOAD_KEY_V3
+          mkdir -p core && tar -xzf "$RUNNER_TEMP/core.tar.gz" -C core && rm -f "$RUNNER_TEMP/core.tar.gz"
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
       - run: python -m pip install -q -r core/requirements.txt
@@ -137,8 +177,10 @@ jobs:
           done
       - name: Merge cells
         working-directory: core
+        env:
+          TRIAL_SPEC: ${{ inputs.trial_spec }}
         run: |
-          python3 -m backtest_lab.zone_quant.cli merge --spec "${{ inputs.trial_spec }}" --config-dir config --results-dir ../results
+          python3 -m backtest_lab.zone_quant.cli merge --spec "$TRIAL_SPEC" --config-dir config --results-dir ../results
       - uses: actions/upload-artifact@v4
         with:
           name: summary
