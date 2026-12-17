@@ -100,29 +100,33 @@ jobs:
           mkdir -p core "$RUNNER_TEMP/data" && tar -xzf "$RUNNER_TEMP/core.tar.gz" -C core && tar -xzf "$RUNNER_TEMP/data.tar.gz" -C "$RUNNER_TEMP/data"
           rm -f "$RUNNER_TEMP/core.tar.gz" "$RUNNER_TEMP/data.tar.gz"
           DATA_DIR="$(python3 - <<'PY'
-          import json, os, pathlib, sys
+          import json, os, pathlib, shutil, sys
           spec = json.load(open("core/" + os.environ["TRIAL_SPEC"]))
           root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "data"
-          for manifest in root.rglob("manifest.json"):
+          # 既有 8002 资产结构：json_batch_manifest.json + raw_windows/，
+          # 缺 v3 loader 要的 manifest.json/SHA256SUMS.arm1，随 v3 载荷
+          # 带入补齐；loader 逐窗哈希校验，资产窗不一致即响亮失败。
+          for parent in [root] + sorted(p for p in root.rglob("*") if p.is_dir()):
+              if not (parent / "raw_windows").is_dir():
+                  continue
+              if not (parent / "manifest.json").is_file():
+                  src = pathlib.Path("core/backtest_lab/zone_quant/data_manifest") / spec["data_batch"]
+                  for name in ("manifest.json", "SHA256SUMS.arm1"):
+                      if (src / name).is_file():
+                          shutil.copy(src / name, parent / name)
               try:
-                  batch = json.loads(manifest.read_text())["batch"]
+                  batch = json.loads((parent / "manifest.json").read_text())["batch"]
               except Exception:
                   continue
-              if batch != spec["data_batch"]:
-                  continue
-              parent = manifest.parent
-              if (parent / "raw_windows").is_dir():
-                  print(parent.resolve()); break
-              if (parent / "windows").is_dir():
-                  (parent / "raw_windows").symlink_to(parent / "windows")
+              if batch == spec["data_batch"]:
                   print(parent.resolve()); break
           else:
               print("decrypted data tree (names only):", file=sys.stderr)
               for p in sorted(root.rglob("*")):
-                  if len(p.relative_to(root).parts) <= 3:
+                  if len(p.relative_to(root).parts) <= 2:
                       print(" ", p.relative_to(root), file=sys.stderr)
-              sys.exit("decrypted data: no manifest.json with batch "
-                       f"{spec['data_batch']!r} + raw_windows/ or windows/ found")
+              sys.exit("decrypted data: no raw_windows/ dir with manifest "
+                       f"batch {spec['data_batch']!r} found")
           PY
           )"
           echo "data_dir=$DATA_DIR" >> "$GITHUB_OUTPUT"
